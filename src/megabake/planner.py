@@ -9,7 +9,7 @@ from typing import Any
 from .bodies.catalog import get_candidates
 from .bodies.interface import BodyConfig, SelectionPolicy, TargetFacts
 from .graph import DTYPE_BYTES, ComputeGraph, Region
-from .ir import AxisAffine, DataIndex, TensorProgram
+from .ir import AxisAffine, DataIndex, ExprIndex, TensorProgram
 from .ops import Attention
 from .plan import (
     BodySelectionPlan,
@@ -399,7 +399,7 @@ def _body_order(
     program: TensorProgram,
     policy: SelectionPolicy,
 ) -> tuple[int, ...]:
-    if program.family == "attention" and getattr(region.semantics, "recurrent", None) is None:
+    if program.family == "attention":
         return _attention_body_order(config, region, policy)
     if program.family == "contraction" and program.store.shape:
         return _contraction_body_order(config, program, policy)
@@ -554,7 +554,7 @@ def _make_tile_map(
         domain for domain in program.iteration_domains if domain.axis not in program.reduction_axes
     )
     output_axes = tuple(domain.axis for domain in output_domains)
-    if tuple(output_contract.axes) != output_axes:
+    if program.store.axes is None and tuple(output_contract.axes) != output_axes:
         raise InvalidTileMap(f"{selected.region_id} output axes do not match its domains")
 
     input_layouts: list[tuple[str, CuTeLayout]] = []
@@ -598,6 +598,16 @@ def _make_tile_map(
         input_layouts.append((load.value_id, layout))
 
     grid = TileGrid(program.store.shape, _output_tile_shape(program, body))
+    logical_output_layout = (
+        CuTeLayout(
+            program.store.dtype,
+            program.store.shape,
+            _contiguous_strides(program.store.shape),
+            output_layout.alignment_bytes,
+        )
+        if program.store.axes is not None
+        else output_layout
+    )
     reduction_size = prod(
         domain.size for domain in program.iteration_domains if domain.axis in program.reduction_axes
     )
@@ -607,7 +617,7 @@ def _make_tile_map(
             output=_logical_tile(
                 program.store.value_id,
                 output_axes,
-                output_layout,
+                logical_output_layout,
                 origin,
                 grid.tile_shape,
             ),
@@ -634,6 +644,15 @@ def _make_tile_map(
             if conversion.target_region_id == selected.region_id
         ),
     )
+
+
+def _contiguous_strides(shape: Sequence[int]) -> tuple[int, ...]:
+    strides = []
+    stride = 1
+    for size in reversed(shape):
+        strides.append(stride)
+        stride *= size
+    return tuple(reversed(strides))
 
 
 def _output_tile_shape(program: TensorProgram, body: BodyConfig) -> tuple[int, ...]:
@@ -696,7 +715,8 @@ def _input_tile(
         **{axis: (0, size - 1) for axis, size in reduction_domains.items()},
     }
     for axis in load.axes:
-        if isinstance(axis, DataIndex):
+        if isinstance(axis, (DataIndex, ExprIndex)):
+            # A computed index may address any element of its dimension.
             origin.append(0)
             shape.append(layout.shape[len(origin) - 1])
             continue
@@ -763,30 +783,45 @@ def _conversion_cost(layout: CuTeLayout) -> int:
 # --------------------------------------------------------------------------
 # The plan's mapping on a device tree
 
-# One page of the producer's ring: 64 weight rows of a 64-wide K tile plus a
-# 16-row activation slot, BF16 (HopperWgmmaGemmPersistentKernel.ring_pages).
+# One page of the producer's ring: 64 weight rows of a 64-wide K tile plus an
+# activation slot of the launch's token rows, BF16
+# (HopperWgmmaGemmPersistentKernel.ring_pages).
 RING_PAGE_WEIGHT_BYTES = 64 * 64 * 2
-RING_PAGE_BYTES = RING_PAGE_WEIGHT_BYTES + 16 * 64 * 2
 
 
-def producer_possible(plan: Any) -> bool:
-    """Whether codegen can give the plan a producer warpgroup: every tensor
-    core GEMM is an unsplit swapAB GEMM with 16-row activation slots."""
+def ring_page_bytes(token_rows: int) -> int:
+    return RING_PAGE_WEIGHT_BYTES + token_rows * 64 * 2
+
+
+def ring_token_tile(plan: Any) -> int | None:
+    """The token rows of the plan's ring pages: its GEMMs' shared swapAB
+    token tile, or None when codegen cannot give the plan a producer
+    warpgroup (planner.producer_possible)."""
     from .bodies.cuda.sm90.gemm import is_swap_ab, split_k
-    from .runtime import WEIGHT_STREAM_STAGES, producer_warp_enabled
+    from .runtime import WEIGHT_STREAM_STAGES, producer_warp_enabled, ring_split_enabled, ring_token_rows
 
     gemms = [phase.body for phase in plan.phases if phase.body.provider == "g0_range"]
-    return (
-        bool(gemms)
+    rows = {body.tiles.cta_shape[0] for body in gemms}
+    if not (
+        gemms
         and producer_warp_enabled()
         and not WEIGHT_STREAM_STAGES
         and plan.launch.threads_per_block % 128 == 0
         and plan.launch.threads_per_block <= 256
-        and all(
-            is_swap_ab(body) and split_k(body) == 1 and body.tiles.cta_shape[0] == 16
-            for body in gemms
-        )
-    )
+        and len(rows) == 1
+        and next(iter(rows)) in ring_token_rows()
+        and all(is_swap_ab(body) for body in gemms)
+        and (ring_split_enabled() or all(split_k(body) == 1 for body in gemms))
+    ):
+        return None
+    return next(iter(rows))
+
+
+def producer_possible(plan: Any) -> bool:
+    """Whether codegen can give the plan a producer warpgroup: every tensor
+    core GEMM is a swapAB GEMM with one token tile the ring takes (16 rows
+    and unsplit with MEGABAKE_RING_SPLIT=0)."""
+    return ring_token_tile(plan) is not None
 
 
 def map_plan(plan: Any, tree: Any, kv_valid_length: int | None = None) -> Any:
@@ -811,7 +846,7 @@ def map_plan(plan: Any, tree: Any, kv_valid_length: int | None = None) -> Any:
             staged,
             tree,
             free_bytes=tree.leaf.capacity_bytes,
-            page_bytes=RING_PAGE_BYTES,
+            page_bytes=ring_page_bytes(ring_token_tile(plan)),
             staged_bytes_per_page=RING_PAGE_WEIGHT_BYTES,
         )
     mapping = KernelMapping(
@@ -839,7 +874,7 @@ def with_emitted_staging(plan: Any, producer: bool, ring_pages: int) -> Any:
         mapping.staging,
         producer=producer,
         ring_pages=ring_pages,
-        page_bytes=RING_PAGE_BYTES if producer else 0,
+        page_bytes=ring_page_bytes(ring_token_tile(plan)) if producer else 0,
     )
     mapped = _replace(plan, mapping=_replace(mapping, staging=staging))
     intervals = [

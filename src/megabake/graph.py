@@ -232,6 +232,14 @@ def _schema_alias_sources(
     return sources
 
 
+def _is_functional_higher_order_op(target: Any) -> bool:
+    """HigherOrderOperators with no ATen ``_schema`` that neither mutate nor
+    alias their inputs: ``flex_attention`` returns fresh output and logsumexp
+    tensors."""
+    flex = getattr(getattr(torch.ops, "higher_order", None), "flex_attention", None)
+    return flex is not None and target is flex
+
+
 def _storage_relation(
     node: torch.fx.Node,
     result_index: int,
@@ -248,6 +256,8 @@ def _storage_relation(
             aliases=(source_id,),
             unknown=source.unknown,
         )
+    if _is_functional_higher_order_op(node.target):
+        return StorageRelation(storage_id=value_id)
     schema = getattr(node.target, "_schema", None)
     if schema is None:
         operand_ids = tuple(
@@ -287,6 +297,8 @@ def _effects(node: torch.fx.Node) -> dict[str, Any]:
         return {"unknown": False, "mutates_inputs": False}
     if node.target is operator.getitem:
         return {"unknown": False, "mutates_inputs": False}
+    if _is_functional_higher_order_op(node.target):
+        return {"unknown": False, "mutates_inputs": False}
     schema = getattr(node.target, "_schema", None)
     if schema is None:
         return {"unknown": True, "may_mutate_inputs": True}
@@ -299,8 +311,8 @@ def _with_mutated_operands(
     node_values: Mapping[torch.fx.Node, tuple[str, ...]],
 ) -> dict[str, Any]:
     """Add ``mutated_operands``, the values a mutable op's schema says it
-    writes, when the op names them (``megabake::linear_attention`` writes
-    only its state; its weights stay read-only)."""
+    writes (``index_put_(cache, indices, values)`` writes ``cache`` only; its
+    indices and values stay read-only)."""
     schema = getattr(node.target, "_schema", None)
     if not effects.get("mutates_inputs") or schema is None:
         return effects
@@ -365,6 +377,86 @@ def _is_self_copy(node: torch.fx.Node) -> bool:
     )
 
 
+_INDEX_PUT_TARGETS = frozenset(
+    {
+        torch.ops.aten.index_put.default,
+        torch.ops.aten._unsafe_index_put,
+        getattr(torch.ops.aten, "_unsafe_index_put", None)
+        and torch.ops.aten._unsafe_index_put.default,
+    }
+    - {None}
+)
+
+
+# Functional scatters AOT pairs with ``copy_(base, scatter(base, ...))`` when
+# the source mutated an input in place, and their in-place forms.
+_FUNCTIONAL_SCATTER_TARGETS = _INDEX_PUT_TARGETS | frozenset(
+    {
+        torch.ops.aten.index_copy.default,
+        torch.ops.aten.scatter.src,
+        torch.ops.aten.slice_scatter.default,
+    }
+)
+_INPLACE_SCATTER_TARGETS = frozenset(
+    {
+        torch.ops.aten.index_put_.default,
+        torch.ops.aten.index_copy_.default,
+        torch.ops.aten.scatter_.src,
+    }
+)
+
+
+def _scatter_accumulates(node: torch.fx.Node) -> bool:
+    """Whether a scatter combines with the values it overwrites
+    (``index_put(..., accumulate=True)``); the others only overwrite."""
+    if node.target in _INDEX_PUT_TARGETS or node.target is torch.ops.aten.index_put_.default:
+        return bool(node.args[3] if len(node.args) > 3 else node.kwargs.get("accumulate", False))
+    return bool(node.kwargs.get("reduce"))
+
+
+def _is_inplace_index_put_copy(node: torch.fx.Node) -> bool:
+    """Detect AOTAutograd's ``scattered = scatter(base, ...); copy_(base, scattered)``
+    idiom on a placeholder input, for a non-accumulating ``index_put``,
+    ``index_copy``, ``scatter.src`` or ``slice_scatter``. Folding ``copy_`` into
+    the scatter lets it mutate ``base`` directly at its source's size instead
+    of copying the entire base twice."""
+    if (
+        node.op != "call_function"
+        or node.target is not torch.ops.aten.copy_.default
+        or len(node.args) < 2
+        or node.kwargs.get("non_blocking", False)
+    ):
+        return False
+    dest, src = node.args[0], node.args[1]
+    if (
+        not isinstance(dest, torch.fx.Node)
+        or not isinstance(src, torch.fx.Node)
+        or dest.op != "placeholder"
+        or src.op != "call_function"
+        or src.target not in _FUNCTIONAL_SCATTER_TARGETS
+        or len(src.args) < 3
+        or src.args[0] is not dest
+    ):
+        return False
+    return not _scatter_accumulates(src)
+
+
+def _is_inplace_index_put(node: torch.fx.Node) -> bool:
+    """An in-place scatter without accumulation: ``index_put_`` (Inductor's
+    reinplacing pass turns StaticCache's ``index_put`` + ``copy_`` into it),
+    or ``index_copy_`` / ``scatter_.src`` of a graph input."""
+    if (
+        node.op != "call_function"
+        or node.target not in _INPLACE_SCATTER_TARGETS
+        or len(node.args) < 3
+        or not isinstance(node.args[0], torch.fx.Node)
+    ):
+        return False
+    if node.target is not torch.ops.aten.index_put_.default and node.args[0].op != "placeholder":
+        return False
+    return not _scatter_accumulates(node)
+
+
 def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
     graph.graph.lint()
     values: dict[str, Value] = {}
@@ -374,6 +466,12 @@ def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
     inputs: list[str] = []
     input_specs = list(getattr(context, "input_specs", []))
     input_order = list(getattr(context, "input_order", []))
+    inplace_scatter_nodes: dict[torch.fx.Node, torch.fx.Node] = {}
+    for candidate in graph.graph.nodes:
+        if _is_inplace_index_put_copy(candidate):
+            inplace_scatter_nodes[candidate.args[1]] = candidate.args[0]
+        elif _is_inplace_index_put(candidate):
+            inplace_scatter_nodes[candidate] = candidate.args[0]
 
     for node in graph.graph.nodes:
         source_id = _source_id(node)
@@ -409,10 +507,13 @@ def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
         if node.op == "output":
             continue
 
-        if _is_self_copy(node):
-            # Reinplacing leaves copy_(x, x) after an in-place state update;
-            # it writes nothing and returns its destination.
-            node_values[node] = node_values[node.args[0]]
+        if _is_self_copy(node) or _is_inplace_index_put_copy(node):
+            # Reinplacing leaves copy_(x, x) after an in-place state update,
+            # and copy_(cache, index_put(cache, ...)) is performed in place by
+            # the scatter itself.
+            node_values[node] = node_values[
+                node.args[1] if _is_inplace_index_put_copy(node) else node.args[0]
+            ]
             continue
 
         metadata = _metadata(node, graph, None)
@@ -425,6 +526,15 @@ def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
 
         for index, (value_id, result) in enumerate(zip(result_ids, result_leaves)):
             result_metadata = _tensor_metadata(result)
+            if node in inplace_scatter_nodes:
+                dest_id = node_values[inplace_scatter_nodes[node]][0]
+                dest_storage = values[dest_id].storage_relation
+                relation = StorageRelation(
+                    storage_id=dest_storage.storage_id or dest_id,
+                    aliases=(dest_id,),
+                )
+            else:
+                relation = _storage_relation(node, index, values, node_values, value_id)
             values[value_id] = Value(
                 id=value_id,
                 name=f"{node.name}{'' if result_count == 1 else f'.{index}'}",
@@ -433,7 +543,7 @@ def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
                 dtype=result_metadata["dtype"],
                 device=result_metadata["device"],
                 strides=result_metadata["strides"],
-                storage_relation=_storage_relation(node, index, values, node_values, value_id),
+                storage_relation=relation,
                 kind="attribute" if node.op == "get_attr" else "result",
                 binding_name=node.target if node.op == "get_attr" else None,
                 type_name=result_metadata["type_name"],
@@ -442,6 +552,15 @@ def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
             )
 
         op_id = f"op:{node.name}"
+        op_effects = _with_mutated_operands(_effects(node), node, node_values)
+        if node in inplace_scatter_nodes:
+            dest_id = node_values[inplace_scatter_nodes[node]][0]
+            op_effects = {
+                "unknown": False,
+                "mutates_inputs": True,
+                "mutated_operands": (dest_id,),
+                "inplace_scatter": True,
+            }
         ops[op_id] = Op(
             id=op_id,
             source_fx_ids=(source_id,),
@@ -453,7 +572,7 @@ def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
                 "fx_kwargs": node.kwargs,
             },
             tensor_program=None,
-            effects=_with_mutated_operands(_effects(node), node, node_values),
+            effects=op_effects,
             numerical_rules={"known": False, "reason": "task-03 lowering pending"},
             source_location=getattr(node, "stack_trace", None),
             result_reconstruction=result_reconstruction,
@@ -634,7 +753,11 @@ def verify_compute_graph(graph: ComputeGraph) -> None:
     }
     for source_id, node in graph.source_nodes.items():
         if node.op in {"get_attr", "call_function", "call_method", "call_module"}:
-            if source_id not in operation_source_ids and not _is_self_copy(node):
+            if (
+                source_id not in operation_source_ids
+                and not _is_self_copy(node)
+                and not _is_inplace_index_put_copy(node)
+            ):
                 raise ValueError(f"FX operation {source_id} was not imported")
 
     _check_cycle(graph.ops, graph.values)

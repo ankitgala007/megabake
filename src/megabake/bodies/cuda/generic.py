@@ -16,6 +16,7 @@ from ...ir import (
     Cast,
     Constant,
     DataIndex,
+    ExprIndex,
     IndexedLoad,
     Load,
     ScalarExpression,
@@ -78,6 +79,8 @@ class GeneratedReductionBody:
     # Work-iterator stride between tiles (``GeneratedBody.work_step``).
     work_step: int = 1
     scratch_elements: int = 4
+    phase_floats: int = 0
+    phase_counters: int = 0
     work_iterator_dtype: str = "torch.int64"
     work_iterator_encoding: str = "one flat output index per CTA"
     scratch_encoding: str = "scratch[block, warp] holds one accumulator partial per warp"
@@ -187,8 +190,13 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
     hoisted_names = {load.id: f"load_{index}" for index, load in enumerate(program.loads)}
     index_load_ids = {
         axis.load_id for load in program.loads for axis in load.axes if isinstance(axis, DataIndex)
+    } | {
+        axis.load_id
+        for axis in (program.store.axes or ())
+        if isinstance(axis, DataIndex)
     }
     ordered_loads = sorted(program.loads, key=lambda load: load.id not in index_load_ids)
+    is_scatter = program.store.axes is not None
     # Each thread covers MAP_ELEMENTS_PER_THREAD elements of a tile, strided by
     # the CTA size. Every element's loads are issued before any store, so a
     # tile costs one round of memory latency; a store between them would
@@ -197,6 +205,8 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
     # is guarded.
     elements = MAP_ELEMENTS_PER_THREAD
     tile_elements = threads * elements
+    domain_shape = tuple(domain.size for domain in program.iteration_domains)
+    domain_strides = _contiguous_domain_strides(domain_shape) if is_scatter else program.store.strides
     load_lines = ""
     value_lines = ""
     store_lines = ""
@@ -207,7 +217,7 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
         load_lines += f"        {index} = base + {element * threads}\n"
         load_lines += f"        remainder_{element} = {index}\n"
         coordinates = _coordinate_lines(
-            program.store.shape, program.store.strides, f"remainder_{element}"
+            domain_shape, domain_strides, f"remainder_{element}"
         )
         load_lines += re.sub(r"\bo(\d+)\b", rf"o\1_{element}", coordinates).replace(
             "            ", "        "
@@ -223,6 +233,12 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
                 f"        {hoisted[load.id]} = "
                 f"{_load_access(load, load_indices[load.id], program.loads, names).code}\n"
             )
+        if is_scatter:
+            load_lines += (
+                _scatter_bounds_lines(program.store, hoisted, f"{index} < output_count")
+                .replace("            ", "        ", 1)
+                .replace("\n            ", "\n        ")
+            )
         token = _HOISTED_LOADS.set(hoisted)
         try:
             value = _emit_expression(program.combine, load_indices, names, program.loads)
@@ -230,7 +246,17 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
             _HOISTED_LOADS.reset(token)
         value = _cast_expression(value, program.store.dtype)
         value_lines += f"        value_{element} = {value.code}\n"
-        output_index = ", ".join(names[domain.axis] for domain in program.iteration_domains) or "0"
+        if is_scatter:
+            output_index = ", ".join(
+                hoisted[axis.load_id]
+                if isinstance(axis, DataIndex)
+                else _axis_code(axis, names, program.loads)
+                for axis in (program.store.axes or ())
+            ) or "0"
+        else:
+            output_index = (
+                ", ".join(names[domain.axis] for domain in program.iteration_domains) or "0"
+            )
         store_lines += (
             f"        if {index} < output_count:\n"
             f"            output[{output_index}] = value_{element}\n"
@@ -238,6 +264,10 @@ def emit_map_body(program: TensorProgram, config: BodyConfig) -> GeneratedMapBod
 
     binding_type = ", ".join("cute.Tensor" for _ in range(len(input_value_ids) + 1))
     trap_import = "from megabake.runtime import trap_if\n" if index_load_ids else ""
+    element_count = 1
+    for size in domain_shape:
+        element_count *= size
+    count_expr = str(element_count) if is_scatter else "cute.size(output)"
     source = f"""import cutlass
 import cutlass.cute as cute
 {trap_import}
@@ -253,13 +283,10 @@ def run(
     thread, _, _ = cute.arch.thread_idx()
     workers, _, _ = cute.arch.grid_dim()
     output = tensor_bindings[{len(input_value_ids)}]
-    output_count = cute.size(output)
+    output_count = {count_expr}
     for tile in cutlass.range(block, cute.size(work_iterator), workers):
         base = work_iterator[tile] + thread
 {load_lines}{value_lines}{store_lines}"""
-    element_count = 1
-    for size in program.store.shape:
-        element_count *= size
     tile_count = (element_count + tile_elements - 1) // tile_elements
     return GeneratedMapBody(
         source=source,
@@ -270,8 +297,12 @@ def run(
     )
 
 
-def emit_reduction_body(program: TensorProgram, config: BodyConfig) -> GeneratedReductionBody:
+def emit_reduction_body(
+    program: TensorProgram, config: BodyConfig, *, workers: int | None = None
+) -> GeneratedReductionBody:
     _validate_reduction_body(program, config)
+    if _ordered_reduction_operator(program.combine) == "argmax":
+        return _emit_argmax_reduction_body(program, config, workers=workers)
 
     threads = config.participants.participating_threads
     warps = threads // 32
@@ -378,6 +409,221 @@ def run(
     output_count = 1
     for size in program.store.shape:
         output_count *= size
+    return GeneratedReductionBody(
+        source=source,
+        threads_per_cta=threads,
+        reduction_tile=threads,
+        tile_count=output_count,
+        scratch_elements=warps,
+    )
+
+
+# Key bits below an argmax value: 0xFFFFFFFF - index, so the lower index of
+# two equal values has the larger key.
+_ARGMAX_INDEX_MASK = 0xFFFFFFFF
+
+
+def _emit_argmax_reduction_body(
+    program: TensorProgram, config: BodyConfig, *, workers: int | None = None
+) -> GeneratedReductionBody:
+    """One output row per CTA, matching ``torch.argmax``: a NaN beats every
+    number, equal values (+0.0 and -0.0 included) keep the lowest index.
+
+    Each (value, index) packs into one Int64 key whose signed order is that
+    order: the value's Float32 bits made order-preserving above (NaN made
+    the largest, -0.0 made +0.0), ``0xFFFFFFFF - index`` below. Threads, warps
+    and the CTA then reduce with an integer maximum, and the index is
+    unpacked from the winning key."""
+    threads = config.participants.participating_threads
+    warps = threads // 32
+    output_domains = [
+        domain for domain in program.iteration_domains if domain.axis not in program.reduction_axes
+    ]
+    reduction_domain = next(
+        domain for domain in program.iteration_domains if domain.axis in program.reduction_axes
+    )
+    axis_coordinates = {domain.axis: f"o{index}" for index, domain in enumerate(output_domains)}
+    reduction_coordinate = f"r{program.reduction_axes.index(reduction_domain.axis)}"
+    input_value_ids = tuple(dict.fromkeys(load.value_id for load in program.loads))
+    binding_indices = {value_id: index for index, value_id in enumerate(input_value_ids)}
+    load_indices = {load.id: binding_indices[load.value_id] for load in program.loads}
+    # The compared value is combine's non-accumulator operand, so a fused
+    # producer (ops.prologue) is evaluated, not skipped.
+    assert isinstance(program.combine, Binary)
+    compared = (
+        program.combine.rhs
+        if _expression_has_accumulator(program.combine.lhs)
+        else program.combine.lhs
+    )
+    value = _cast_expression(
+        _emit_expression(
+            compared,
+            load_indices,
+            {**axis_coordinates, reduction_domain.axis: reduction_coordinate},
+            program.loads,
+        ),
+        "torch.float32",
+    )
+    output_count = 1
+    for size in program.store.shape:
+        output_count *= size
+    splits = 1
+    if workers is not None and reduction_domain.size >= 4096 and output_count < workers:
+        splits = min(workers // output_count, -(-reduction_domain.size // 256))
+    chunk_size = -(-reduction_domain.size // splits)
+    # The coordinates peel a copy: the split body still indexes its row's
+    # partial slots and arrival counter by ``output_index`` afterwards.
+    coordinate_lines = "            output_rest = output_index\n" + _coordinate_lines(
+        program.store.shape, program.store.strides, "output_rest"
+    )
+    output_coordinates = ", ".join(axis_coordinates[domain.axis] for domain in output_domains)
+    binding_type = ", ".join("cute.Tensor" for _ in range(len(input_value_ids) + 1))
+    output_type = _cutlass_type(program.store.dtype)
+    mask = _ARGMAX_INDEX_MASK
+    if splits > 1:
+        unroll = ", unroll_full=True" if -(-chunk_size // threads) <= _UNROLL_ITERATIONS else ""
+        source = f"""import cutlass
+import cutlass.cute as cute
+from megabake.runtime import bits_to_f32, f32_to_bits
+
+
+@cute.kernel
+def run(
+    work_iterator: cute.Tensor,
+    tensor_bindings: tuple[{binding_type}],
+    scratch: cute.Tensor,
+    epilogue,
+):
+    block, _, _ = cute.arch.block_idx()
+    thread, _, _ = cute.arch.thread_idx()
+    workers, _, _ = cute.arch.grid_dim()
+    floats, counters, float_base, counter_base = epilogue
+    warp = thread // 32
+    lane = thread % 32
+    output = tensor_bindings[{len(input_value_ids)}]
+    output_count = cute.size(output)
+    for tile in cutlass.range(block, cute.size(work_iterator), workers):
+        item = cutlass.Int32(work_iterator[tile])
+        output_index = item // {splits}
+        split = item % {splits}
+        if output_index < output_count:
+{coordinate_lines}            start = split * {chunk_size}
+            stop = start + {chunk_size}
+            if stop > {reduction_domain.size}:
+                stop = cutlass.Int32({reduction_domain.size})
+            best = cutlass.Int64({-(2**63)})
+            for step_idx in cutlass.range(thread, {chunk_size}, {threads}{unroll}):
+                reduction_index = start + step_idx
+                if reduction_index < stop:
+                    {reduction_coordinate} = reduction_index
+                    bits = f32_to_bits({value.code})
+                    if (bits & cutlass.Int32(0x7FFFFFFF)) > cutlass.Int32(0x7F800000):
+                        bits = cutlass.Int32(0x7FC00000)
+                    if bits == cutlass.Int32({-(2**31)}):
+                        bits = cutlass.Int32(0)
+                    if bits < cutlass.Int32(0):
+                        bits = bits ^ cutlass.Int32(0x7FFFFFFF)
+                    key = (cutlass.Int64(bits) << 32) | (cutlass.Int64({mask}) - cutlass.Int64(reduction_index))
+                    if key > best:
+                        best = key
+            best = cute.arch.warp_reduction_max(best)
+            if lane == 0:
+                scratch[block, warp] = best
+            cute.arch.sync_threads()
+            if thread == 0:
+                cta_best = scratch[block, 0]
+                for warp_index in cutlass.range_constexpr(1, {warps}):
+                    partial = scratch[block, warp_index]
+                    if partial > cta_best:
+                        cta_best = partial
+                slot = float_base + (output_index * {splits} + split) * 2
+                low_i32 = (cta_best & cutlass.Int64(0xFFFFFFFF)).to(cutlass.Int32)
+                high_i32 = (cta_best >> 32).to(cutlass.Int32)
+                cute.arch.store(floats.iterator + slot, bits_to_f32(low_i32), cop="cg")
+                cute.arch.store(floats.iterator + slot + 1, bits_to_f32(high_i32), cop="cg")
+                cute.arch.fence_acq_rel_gpu()
+                arrived = cute.arch.atomic_add(
+                    counters.iterator + counter_base + output_index,
+                    cutlass.Int32(1),
+                    sem="acq_rel",
+                    scope="gpu",
+                )
+                if arrived == cutlass.Int32({splits - 1}):
+                    cute.arch.fence_acq_rel_gpu()
+                    first_slot = float_base + output_index * {splits * 2}
+                    row_best = cutlass.Int64({-(2**63)})
+                    for s in cutlass.range({splits}):
+                        lo = f32_to_bits(cute.arch.load(floats.iterator + first_slot + s * 2, cutlass.Float32, cop="cg")).to(cutlass.Int64) & cutlass.Int64(0xFFFFFFFF)
+                        hi = f32_to_bits(cute.arch.load(floats.iterator + first_slot + s * 2 + 1, cutlass.Float32, cop="cg")).to(cutlass.Int64)
+                        cand = (hi << 32) | lo
+                        if cand > row_best:
+                            row_best = cand
+                    output[{output_coordinates}] = (cutlass.Int64({mask}) - (row_best & cutlass.Int64({mask}))).to({output_type})
+                    cute.arch.atomic_exch(
+                        counters.iterator + counter_base + output_index,
+                        cutlass.Int32(0),
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+            cute.arch.sync_threads()
+"""
+        return GeneratedReductionBody(
+            source=source,
+            threads_per_cta=threads,
+            reduction_tile=threads,
+            tile_count=output_count * splits,
+            scratch_elements=warps,
+            phase_floats=output_count * splits * 2,
+            phase_counters=output_count,
+        )
+    source = f"""import cutlass
+import cutlass.cute as cute
+from megabake.runtime import f32_to_bits
+
+
+@cute.kernel
+def run(
+    work_iterator: cute.Tensor,
+    tensor_bindings: tuple[{binding_type}],
+    scratch: cute.Tensor,
+    epilogue,
+):
+    block, _, _ = cute.arch.block_idx()
+    thread, _, _ = cute.arch.thread_idx()
+    workers, _, _ = cute.arch.grid_dim()
+    warp = thread // 32
+    lane = thread % 32
+    output = tensor_bindings[{len(input_value_ids)}]
+    output_count = cute.size(output)
+    for tile in cutlass.range(block, cute.size(work_iterator), workers):
+        output_index = work_iterator[tile]
+        if output_index < output_count:
+{coordinate_lines}            best = cutlass.Int64({-(2**63)})
+            for reduction_index in {_strided_range("thread", reduction_domain.size, threads)}:
+                {reduction_coordinate} = reduction_index
+                bits = f32_to_bits({value.code})
+                if (bits & cutlass.Int32(0x7FFFFFFF)) > cutlass.Int32(0x7F800000):
+                    bits = cutlass.Int32(0x7FC00000)
+                if bits == cutlass.Int32({-(2**31)}):
+                    bits = cutlass.Int32(0)
+                if bits < cutlass.Int32(0):
+                    bits = bits ^ cutlass.Int32(0x7FFFFFFF)
+                key = (cutlass.Int64(bits) << 32) | (cutlass.Int64({mask}) - cutlass.Int64(reduction_index))
+                if key > best:
+                    best = key
+            best = cute.arch.warp_reduction_max(best)
+            if lane == 0:
+                scratch[block, warp] = best
+            cute.arch.sync_threads()
+            if thread == 0:
+                best = scratch[block, 0]
+                for warp_index in cutlass.range_constexpr(1, {warps}):
+                    partial = scratch[block, warp_index]
+                    if partial > best:
+                        best = partial
+                output[{output_coordinates}] = (cutlass.Int64({mask}) - (best & cutlass.Int64({mask}))).to({output_type})
+            cute.arch.sync_threads()
+"""
     return GeneratedReductionBody(
         source=source,
         threads_per_cta=threads,
@@ -527,11 +773,15 @@ def _emit_row_reduction_body(
         if domain.axis not in program.reduction_axes
     )
     post_steps = -(-post_count // threads)
+    # Loads of the output loop that the reduction does not feed: issued before
+    # the reduction, so a row costs one round of memory latency, not two (the
+    # norm weight of an RMS norm is otherwise first read after the reduction).
+    early_loads = ""
     if post_steps <= _UNROLL_ITERATIONS:
         # Straight-line output loop: every step's loads first, then every
         # step's stores, so the loads are in flight together; a store before
         # a later load would serialize them (the pointers may alias).
-        post_loop = _staged_post_lines(
+        early_loads, post_loop = _staged_post_lines(
             program,
             threads,
             post_steps,
@@ -583,7 +833,7 @@ def run(
     for tile in cutlass.range(block, cute.size(work_iterator), workers):
         row_index = work_iterator[tile]
         if row_index < {row_count}:
-{_row_major_lines(row_domains, axis_coordinates, "row_index", "            ")}            accumulator = {accumulator_type}({accumulator.code})
+{_row_major_lines(row_domains, axis_coordinates, "row_index", "            ")}{early_loads}            accumulator = {accumulator_type}({accumulator.code})
             for reduction_index in {_strided_range("thread", reduction_domain.size, threads)}:
                 {reduction_coordinate} = reduction_index
                 accumulator = {combine.code}
@@ -614,8 +864,9 @@ def _staged_post_lines(
     axis_coordinates: Mapping[str, str],
     hoisted_names: Mapping[str, str],
     load_indices: Mapping[str, int],
-) -> str:
-    """The row reduction's output loop, unrolled at generation time.
+) -> tuple[str, str]:
+    """The row reduction's output loop, unrolled at generation time: its
+    loads, which do not depend on the reduction, and its stores.
 
     Step ``s`` covers ``thread + s * threads``. Coordinates wrap modulo each
     axis, so the loads of a step past the end stay in bounds; only its store
@@ -656,7 +907,7 @@ def _staged_post_lines(
             store_lines.append(f"                output[{coordinates}] = {value.code}\n")
         else:
             store_lines.append(f"            output[{coordinates}] = {value.code}\n")
-    return "".join(load_lines) + "".join(store_lines)
+    return "".join(load_lines), "".join(store_lines)
 
 
 def emit_contraction_body(program: TensorProgram, config: BodyConfig) -> GeneratedContractionBody:
@@ -734,9 +985,9 @@ def run(
 
 def _validate_map_body(program: TensorProgram, config: BodyConfig) -> None:
     validate_body_config(config)
-    if program.family not in {"elementwise", "copy", "gather", "concat"}:
+    if program.family not in {"elementwise", "copy", "gather", "concat", "scatter"}:
         raise UnsupportedMapBody(
-            f"map body generator supports elementwise, copy, and gather, not {program.family}"
+            f"map body generator supports elementwise, copy, gather, and scatter, not {program.family}"
         )
     if config.semantic.operation_family != program.family:
         raise UnsupportedMapBody("body config and tensor program families differ")
@@ -760,7 +1011,49 @@ def _validate_map_body(program: TensorProgram, config: BodyConfig) -> None:
     if any(stride < 0 for stride in program.store.strides):
         raise UnsupportedMapBody("negative output strides are not supported")
 
-    _validate_body_layouts(program, config, program.iteration_domains)
+    if program.store.axes is not None:
+        _validate_scatter_layouts(program, config)
+    else:
+        _validate_body_layouts(program, config, program.iteration_domains)
+
+
+def _contiguous_domain_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    strides: list[int] = []
+    stride = 1
+    for size in reversed(shape):
+        strides.append(stride)
+        stride *= size
+    return tuple(reversed(strides))
+
+
+def _validate_scatter_layouts(program: TensorProgram, config: BodyConfig) -> None:
+    expected_input_ids = {load.value_id for load in program.loads}
+    if set(config.layouts.inputs) != expected_input_ids:
+        raise UnsupportedMapBody("scatter input layouts do not match tensor program loads")
+    if set(config.layouts.outputs) != {program.store.value_id}:
+        raise UnsupportedMapBody("scatter output layouts do not match tensor program store")
+    target_shape = program.store.target_shape or program.store.shape
+    output_layout = config.layouts.outputs[program.store.value_id]
+    if (
+        output_layout.strides != tuple(program.store.strides)
+        or output_layout.dtype != program.store.dtype
+        or output_layout.shape != tuple(target_shape)
+    ):
+        raise UnsupportedMapBody("scatter output layout does not match target tensor")
+
+
+def _scatter_bounds_lines(
+    store: Any, hoisted_names: Mapping[str, str], active_guard: str
+) -> str:
+    lines = ""
+    target_shape = store.target_shape or store.shape
+    for position, axis in enumerate(store.axes or ()):
+        if not isinstance(axis, DataIndex):
+            continue
+        index = hoisted_names[axis.load_id]
+        size = target_shape[position]
+        lines += f"            trap_if(({active_guard}) and ({index} < 0 or {index} >= {size}))\n"
+    return lines
 
 
 def _validate_reduction_body(program: TensorProgram, config: BodyConfig) -> None:
@@ -776,15 +1069,23 @@ def _validate_reduction_body(program: TensorProgram, config: BodyConfig) -> None
         raise UnsupportedReductionBody("reduction body generator supports one reduction axis")
     if program.init is None or program.post is None or program.accumulator_dtype is None:
         raise UnsupportedReductionBody("reduction body requires complete reduction state")
-    if _ordered_reduction_operator(program.combine) not in {"add", "maximum"}:
+    operator_kind = _ordered_reduction_operator(program.combine)
+    if operator_kind not in {"add", "maximum", "argmax"}:
         raise UnsupportedReductionBody(
-            "reduction body generator supports ordered addition or maximum"
+            "reduction body generator supports ordered addition, maximum or argmax"
         )
-    if (
-        _ordered_reduction_operator(program.combine) == "maximum"
-        and program.accumulator_dtype != "torch.float32"
-    ):
+    if operator_kind == "maximum" and program.accumulator_dtype != "torch.float32":
         raise UnsupportedReductionBody("maximum reduction requires a float32 accumulator")
+    if operator_kind == "argmax":
+        if program.accumulator_dtype != "torch.int64":
+            raise UnsupportedReductionBody("argmax reduction requires an int64 accumulator")
+        extent = next(
+            domain.size
+            for domain in program.iteration_domains
+            if domain.axis in program.reduction_axes
+        )
+        if extent >= 2**31:
+            raise UnsupportedReductionBody("argmax indices must fit the key's low 32 bits")
     if program.init.dtype != program.accumulator_dtype:
         raise UnsupportedReductionBody("initializer and accumulator dtypes differ")
 
@@ -1110,16 +1411,28 @@ def _load_access(
     return _TypedExpression(access, load.dtype)
 
 
+def binding_indices(loads: Sequence[Any]) -> dict[str, int]:
+    """Each load's ``tensor_bindings`` index: loads of one value share the
+    binding, in first-load order (``codegen`` binds a program's distinct
+    input values in that order)."""
+    values = tuple(dict.fromkeys(load.value_id for load in loads))
+    return {load.id: values.index(load.value_id) for load in loads}
+
+
 def _axis_code(axis: Any, axis_coordinates: Mapping[str, str], loads: tuple) -> str:
     if isinstance(axis, str):
         return axis_coordinates[axis]
     if isinstance(axis, int):
         return str(axis)
     if isinstance(axis, DataIndex):
-        for index, candidate in enumerate(loads):
+        indices = binding_indices(loads)
+        for candidate in loads:
             if candidate.id == axis.load_id:
-                return _load_access(candidate, index, loads, axis_coordinates).code
+                return _load_access(candidate, indices[candidate.id], loads, axis_coordinates).code
         raise UnsupportedMapBody(f"unknown data index {axis.load_id}")
+    if isinstance(axis, ExprIndex):
+        value = _emit_expression(axis.expr, binding_indices(loads), axis_coordinates, loads)
+        return _cast_expression(value, "torch.int64").code
     if not isinstance(axis, AxisAffine):
         raise UnsupportedMapBody(f"unsupported indexed axis {axis!r}")
     code = str(axis.offset)
@@ -1300,6 +1613,7 @@ class GenericBodyProvider:
             "copy",
             "gather",
             "concat",
+            "scatter",
             "reduction",
             "contraction",
         }:
@@ -1315,14 +1629,12 @@ class GenericBodyProvider:
         program: TensorProgram,
         config: BodyConfig,
         *,
-        defer_length_publish: bool = False,
         workers: int | None = None,
     ) -> GeneratedMapBody | GeneratedReductionBody | GeneratedContractionBody:
-        del defer_length_publish, workers
-        if program.family in {"elementwise", "copy", "gather", "concat"}:
+        if program.family in {"elementwise", "copy", "gather", "concat", "scatter"}:
             return emit_map_body(program, config)
         if program.family == "reduction":
-            return emit_reduction_body(program, config)
+            return emit_reduction_body(program, config, workers=workers)
         if program.family == "contraction":
             return emit_contraction_body(program, config)
         raise UnsupportedMapBody(f"no generic body emits {program.family} programs")
@@ -1335,7 +1647,7 @@ class GenericBodyProvider:
             if domain.axis not in program.reduction_axes
         )
         cta_shape = (threads,) + (1,) * max(len(output_domains) - 1, 0)
-        if program.family in {"elementwise", "copy", "gather", "concat", "contraction"}:
+        if program.family in {"elementwise", "copy", "gather", "concat", "scatter", "contraction"}:
             return replace(
                 config, participants=participants, tiles=replace(config.tiles, cta_shape=cta_shape)
             )
@@ -1475,13 +1787,15 @@ def _layouts(program: Any, alignment_bytes: int | None = None) -> LayoutContract
         for domain in program.iteration_domains
         if domain.axis not in program.reduction_axes
     )
+    store_axes = tuple(store.axes) if store.axes is not None else output_axes
+    store_shape = tuple(store.target_shape) if store.target_shape is not None else tuple(store.shape)
     outputs = {
         store.value_id: TensorLayout(
             dtype=store.dtype,
-            axes=output_axes,
+            axes=store_axes,
             strides=tuple(store.strides),
             alignment_bytes=alignment_bytes or DTYPE_BYTES[store.dtype],
-            shape=tuple(store.shape),
+            shape=store_shape,
         )
     }
     return LayoutContract(inputs, outputs)

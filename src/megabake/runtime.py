@@ -218,9 +218,31 @@ def producer_warp_enabled() -> bool:
     return os.environ.get("MEGABAKE_PRODUCER_WARP", "1") == "1"
 
 
+def ring_split_enabled() -> bool:
+    """Whether the producer ring also takes split-K GEMMs and 32- or 64-row
+    token tiles (step 1); MEGABAKE_RING_SPLIT=0 keeps it to unsplit 16-row
+    GEMMs, so a split GEMM takes the producer from the whole kernel."""
+    return os.environ.get("MEGABAKE_RING_SPLIT", "1") == "1"
+
+
+RING_TOKEN_ROWS = (16, 32, 64)
+
+
+def split_spread_enabled() -> bool:
+    """Whether split-K GEMMs spread the fixup over their splits (every split
+    sums and stores 1/splits of its tile) instead of a fixed owner summing
+    and storing the whole tile; MEGABAKE_SPLIT_SPREAD=0 keeps the owner."""
+    return os.environ.get("MEGABAKE_SPLIT_SPREAD", "1") == "1"
+
+
+def ring_token_rows() -> tuple[int, ...]:
+    """The swapAB token tiles (WGMMA N) whose GEMMs can use the ring."""
+    return RING_TOKEN_ROWS if ring_split_enabled() else (16,)
+
+
 def producer_ring_pages() -> int:
-    """Weight pages (8 KiB of A plus 2 KiB of B each) of the producer's
-    ring at most; MEGABAKE_RING_PAGES (default 20), even. Codegen fits it
+    """Weight pages (8 KiB of A plus a B slot of the token rows each) of
+    the producer's ring at most; MEGABAKE_RING_PAGES (default 20), even. Codegen fits it
     to the shared memory left next to the other bodies."""
     pages = int(os.environ.get("MEGABAKE_RING_PAGES", "20"))
     return pages + pages % 2
@@ -419,6 +441,33 @@ def counting_grid_arrive(ready: cute.Tensor, workers: cutlass.Int32):
 
 
 @cute.jit
+def stamped_grid_arrive(
+    ready: cute.Tensor,
+    workers: cutlass.Int32,
+    row: cutlass.Int32,
+    synced_slot: cutlass.Int32,
+    arrived_slot: cutlass.Int32,
+):
+    """``counting_grid_arrive`` for the CTA timer build (MEGABAKE_PHASE_TIMER=cta):
+    thread 0 also reads the global timer once the CTA has synchronized and
+    once its arrival reduction has issued, and stores both into its timer
+    row after the reduction. The release compiles to MEMBAR.ALL.GPU before
+    the reduction, so the second stamp includes the wait for this CTA's
+    earlier memory operations. The CTA fence orders the first read after the
+    sync's release (see codegen._cta_timer_stamp)."""
+    thread, _, _ = cute.arch.thread_idx()
+    cute.arch.sync_threads()
+    if thread == 0:
+        cute.arch.fence_acq_rel_cta()
+        synced = cute.arch.globaltimer_lo()
+        counter = ready.iterator + workers + 1
+        cute.arch.red(counter, cutlass.Int32(1), op="add", dtype="s32", sem="release", scope="gpu")
+        arrived = cute.arch.globaltimer_lo()
+        ready[row + synced_slot] = synced
+        ready[row + arrived_slot] = arrived
+
+
+@cute.jit
 def counting_grid_wait(ready: cute.Tensor, workers: cutlass.Int32, ordinal: cutlass.Int32):
     """The waiting half of ``counting_grid_barrier``."""
     thread, _, _ = cute.arch.thread_idx()
@@ -559,7 +608,7 @@ def register_stall_region(
 def pending_stall_reports() -> list[str]:
     reports = []
     for owner, offset, workers, phase_names in _STALL_REGIONS:
-        region = torch.empty(0, dtype=torch.int64).set_(
+        region = torch.empty(0, dtype=torch.int64, device="cpu").set_(
             owner.untyped_storage(), offset, (stall_region_words(workers),)
         )
         records = stall_records(region.numpy())
@@ -599,6 +648,138 @@ def prefetch_l1(pointer, *, loc=None, ip=None):
         loc=loc,
         ip=ip,
     )
+
+
+@dsl_user_op
+def f32_to_bits(value, *, loc=None, ip=None):
+    """The IEEE-754 bits of Float32 ``value`` as an Int32 (a bitcast, not a
+    conversion): argmax orders values through their integer bits."""
+    from .platform import ir
+
+    bits = llvm.bitcast(
+        ir.IntegerType.get_signless(32), cutlass.Float32(value).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    return cutlass.Int32(bits)
+
+
+@dsl_user_op
+def bits_to_f32(bits, *, loc=None, ip=None):
+    """The Float32 whose IEEE-754 bits are Int32 ``bits`` (a bitcast, the
+    inverse of ``f32_to_bits``): split argmax parks 32-bit key halves in
+    Float32 phase scratch without changing a bit."""
+    from .platform import ir
+
+    value = llvm.bitcast(
+        ir.F32Type.get(), cutlass.Int32(bits).ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    )
+    return cutlass.Float32(value)
+
+
+@dsl_user_op
+def cp_async_shared(shared_address, global_address, size: int, source_bytes, *, loc=None, ip=None):
+    """``cp.async`` of ``size`` bytes (4, 8 or 16) from a global ``address``
+    (Int64) to a shared one (Int32), zero-filling past ``source_bytes``
+    (0 reads nothing). The data does not pass through registers, so the
+    copies a thread keeps in flight do not depend on ptxas's register count
+    (decode attention's staged loops, attention_staged_enabled)."""
+    cache = "cg" if size == 16 else "ca"
+    llvm.inline_asm(
+        res=None,
+        operands_=[
+            cutlass.Int32(shared_address).ir_value(loc=loc, ip=ip),
+            cutlass.Int64(global_address).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(source_bytes).ir_value(loc=loc, ip=ip),
+        ],
+        asm_string=f"cp.async.{cache}.shared.global [$0], [$1], {size}, $2;",
+        constraints="r,l,r,~{memory}",
+        has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+def _i32_struct(count: int):
+    from .platform import ir
+
+    return llvm.StructType.get_literal([ir.IntegerType.get_signless(32)] * count)
+
+
+@dsl_user_op
+def ldmatrix_x4(shared_address, transpose: bool = False, *, loc=None, ip=None):
+    """``ldmatrix.sync.aligned.m8n8.x4`` (``.trans`` when ``transpose``):
+    lanes 8j..8j+7 give the 16-byte rows of matrix j; returns the four
+    32-bit registers (two BF16 each) of the warp-level fragment."""
+    from .platform import ir
+
+    i32 = ir.IntegerType.get_signless(32)
+    result = llvm.inline_asm(
+        _i32_struct(4),
+        [cutlass.Int32(shared_address).ir_value(loc=loc, ip=ip)],
+        "ldmatrix.sync.aligned.m8n8.x4" + (".trans" if transpose else "") + ".shared.b16 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,r,~{memory}",
+        has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(cutlass.Int32(llvm.extractvalue(i32, result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def mma_bf16_16816(a, b, c, *, loc=None, ip=None):
+    """``mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32``: ``a`` four
+    and ``b`` two 32-bit registers of BF16 pairs, ``c`` four FP32
+    accumulators; returns the four FP32 results (rows g and g + 8, columns
+    2t and 2t + 1 for lane 4g + t)."""
+    from .platform import ir
+
+    f32 = ir.F32Type.get()
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([f32] * 4),
+        [
+            *(cutlass.Int32(value).ir_value(loc=loc, ip=ip) for value in a),
+            *(cutlass.Int32(value).ir_value(loc=loc, ip=ip) for value in b),
+            *(cutlass.Float32(value).ir_value(loc=loc, ip=ip) for value in c),
+        ],
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
+        "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
+        has_side_effects=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(cutlass.Float32(llvm.extractvalue(f32, result, [i], loc=loc, ip=ip)) for i in range(4))
+
+
+@dsl_user_op
+def pack_bf16x2(low, high, *, loc=None, ip=None):
+    """Two FP32 values rounded to BF16 (round to nearest) in one 32-bit
+    register, ``low`` in the low half: an mma operand register."""
+    from .platform import ir
+
+    result = llvm.inline_asm(
+        ir.IntegerType.get_signless(32),
+        [
+            cutlass.Float32(high).ir_value(loc=loc, ip=ip),
+            cutlass.Float32(low).ir_value(loc=loc, ip=ip),
+        ],
+        "cvt.rn.bf16x2.f32 $0, $1, $2;",
+        "=r,f,f",
+        has_side_effects=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Int32(result)
+
+
+def attention_staged_enabled() -> bool:
+    """Whether long-context decode attention stages its key and value rows
+    through shared memory with ``cp.async`` (default on; read when the body
+    is generated). MEGABAKE_ATTENTION_STAGED=0 keeps register loads."""
+    return os.environ.get("MEGABAKE_ATTENTION_STAGED", "1") == "1"
 
 
 @dsl_user_op

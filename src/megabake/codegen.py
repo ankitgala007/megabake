@@ -5,6 +5,7 @@ import hashlib
 import inspect
 import itertools
 import json
+import math
 import textwrap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -14,6 +15,7 @@ from typing import Any
 from .bodies.catalog import is_table_gemm, provider, table_gemm
 from .bodies.cuda.generic import emit_map_body
 from .bodies.cuda.sm90.cutlass_gemm import STREAM_TAG_SLOT
+from .bodies.cuda.sm90.attention import ATTENTION_STAGING_SYMBOL
 from .bodies.cuda.sm90.gemm import (
     TABLE_DESCRIPTORS_PER_GEMM,
     HopperWgmmaGemmPersistentKernel,
@@ -28,6 +30,7 @@ from .bodies.cuda.sm90.gemm import (
     table_gemm_shared_bytes,
 )
 from .bodies.cuda.sm90.cutlass_gemm import gemm_stamp_address
+from .bodies.cuda.sm90.gemv import gemv_interval_rows_enabled, gemv_with_rows, interval_gemv_rows
 from .bodies.interface import (
     BodyConfig,
     LayoutContract,
@@ -57,12 +60,21 @@ from .runtime import (
     WEIGHT_STREAM_STAGES,
     call_counter_offset,
     producer_ring_pages,
+    ring_split_enabled,
+    split_spread_enabled,
+    ring_token_rows,
     ring_pages_forced,
     producer_warp_enabled,
     stall_inject_phase,
     stall_timeout_ns,
 )
-from .schedule import EventSchedule
+from .schedule import (
+    EventSchedule,
+    counted_attention_producer,
+    counter_block,
+    fold_consumers,
+    norm_semantics,
+)
 
 
 class UnsupportedCodegen(ValueError):
@@ -623,9 +635,9 @@ def _emit_generic_module(
     )
     launch_smem = "" if has_g0 else f"        smem={shared_memory_bytes},\n"
     runtime_import = (
-        "from megabake.runtime import cooperative_event_worker_loop, publish_event, trap_if, wait_for_event"
+        "from megabake.runtime import cooperative_event_worker_loop, f32_to_bits, publish_event, trap_if, wait_for_event"
         if event_schedule is not None
-        else "from megabake.runtime import cooperative_worker_loop, grid_barrier, trap_if"
+        else "from megabake.runtime import cooperative_worker_loop, f32_to_bits, grid_barrier, trap_if"
     )
     kernel_arguments = [
         "ready: cute.Tensor",
@@ -661,6 +673,8 @@ from cutlass._mlir.dialects import llvm
 
 {runtime_import}
 from megabake.bodies.cuda.sm90.gemm import HopperWgmmaGemmPersistentKernel
+
+{ATTENTION_STAGING_SYMBOL} = 0
 
 {"\n\n".join(g0_definitions)}
 
@@ -764,6 +778,30 @@ def _emit_table_module(
         )
         for selection in plan.selection.selections
     }
+    # Independent GEMVs sharing a barrier interval (q, k and v) get one row
+    # count sized for the whole interval, so each CTA runs one of them.
+    if gemv_interval_rows_enabled():
+        start = 0
+        for index, phase in enumerate(plan.phases):
+            if phase.barrier is None and index + 1 < len(plan.phases):
+                continue
+            members = [
+                item for item in plan.phases[start : index + 1]
+                if item.body.provider == "gemv" and not item.recompute and not item.counted
+            ]
+            start = index + 1
+            if len(members) < 2:
+                continue
+            rows = interval_gemv_rows(
+                [selected[item.region_id].program.store.shape[1] for item in members],
+                plan.launch.grid_size,
+            )
+            if rows is None:
+                continue
+            for item in members:
+                current = selected[item.region_id]
+                if rows > current.body.tiles.cta_shape[1]:
+                    selected[item.region_id] = replace(current, body=gemv_with_rows(current.body, rows))
     tensor_arguments = tuple(
         TensorArgument(
             f"tensor_{index}",
@@ -790,6 +828,8 @@ def _emit_table_module(
     variant_epilogues: dict[int, list[tuple[str, tuple[Any, ...]]]] = {}
     # Per variant: what its definition and runner need once all phases are seen.
     gemm_variant_specs: dict[int, dict[str, Any]] = {}
+    # The most work units (tiles x splits) any phase of a GEMM variant runs.
+    gemm_variant_units: dict[int, int] = {}
     gemm_shapes: list[tuple[int, int, int, bool]] = []
     gemm_template_phases: list[int] = []
     gemm_rows: list[tuple[int, ...]] = []
@@ -818,28 +858,10 @@ def _emit_table_module(
     # GEMM phases: n slot columns from GEMM_PHASE_SLOT_COLUMN resolve
     # (columns 0 and 1 are the GEMM row index and the epilogue kind).
     gemm_resolved_columns: dict[int, int] = {}
-    # Stateful attention phase -> address slot of its KV valid length.
-    length_publishes: dict[int, int] = {}
-    # Stateful attention phases whose interval ends in a grid barrier that no
-    # other length publish uses.
-    deferred_publishes: set[int] = set()
-    closing_barriers: set[int] = set()
-    for phase in plan.phases:
-        if not selected[phase.region_id].program.state_accesses:
-            continue
-        closing = next(
-            (
-                position
-                for position in range(phase.index, len(plan.phases))
-                if plan.phases[position].barrier is not None
-            ),
-            None,
-        )
-        if closing is not None and closing not in closing_barriers:
-            closing_barriers.add(closing)
-            deferred_publishes.add(phase.index)
     representative_phases: list[Any] = []
     scratch_elements: dict[int, int] = {}
+    # Widening to the launch's CTA grows some bodies' scratch (see the ring).
+    widened_scratch: dict[int, int] = {}
 
     def body_variant(
         generated: Any, key: tuple[Any, ...], step: int, symbol: str | None = None
@@ -877,20 +899,47 @@ def _emit_table_module(
     # the kernel prologue zeroes every call. Producer phase -> the base it
     # publishes to; consumer phase -> the base its B loader waits on (its K
     # tile k is the producer's output tile k).
+    # Counted GEMVs wait the same way in their own K loop, a counter covering
+    # wait_blocks[phase] of their K elements. A GEMM producer publishes per
+    # output tile (publish_bases, phase table columns 4 and 5); a decode
+    # attention producer per query head (head_publish_bases, the phase table's
+    # last column, since its columns 4 and 5 locate its phase scratch).
     publish_bases: dict[int, int] = {}
+    head_publish_bases: dict[int, int] = {}
     gemm_wait_bases: dict[int, int] = {}
+    gemv_wait_bases: dict[int, int] = {}
+    wait_blocks: dict[int, int] = {}
     wait_counters = 0
     phase_of_region = {phase.region_id: phase for phase in plan.phases}
     for phase in plan.phases:
         if not phase.counted:
             continue
-        if phase.body.provider != "g0_range" or len(phase.counted) != 1:
+        if phase.body.provider not in {"g0_range", "gemv"} or len(phase.counted) != 1:
             raise UnsupportedCodegen(f"phase {phase.index} cannot count on its producers")
-        produced = selected[phase.counted[0]].program
+        producer = selected[phase.counted[0]]
+        producer_index = phase_of_region[phase.counted[0]].index
         offset = STALL_COUNTER_SLOTS + wait_counters
-        publish_bases[phase_of_region[phase.counted[0]].index] = offset
-        gemm_wait_bases[phase.index] = offset
-        wait_counters += -(-produced.store.shape[1] // 64)
+        block = counter_block(producer)
+        if producer.body.provider in {"g0_range", "gemv"}:
+            publish_bases[producer_index] = offset
+        elif counted_attention_producer(producer):
+            head_publish_bases[producer_index] = offset
+        else:
+            raise UnsupportedCodegen(f"phase {phase.index} counts on an unsupported producer")
+        if phase.body.provider == "g0_range":
+            if block != 64:
+                raise UnsupportedCodegen(f"GEMM phase {phase.index} waits on 64-column tiles only")
+            gemm_wait_bases[phase.index] = offset
+        else:
+            gemv_wait_bases[phase.index] = offset
+            wait_blocks[phase.index] = block
+        # A GEMM producer counts per output column tile (its token tile holds
+        # every row, schedule._counted_source); attention per row and head.
+        wait_counters += (
+            -(-producer.program.store.shape[-1] // block)
+            if producer.body.provider in {"g0_range", "gemv"}
+            else -(-math.prod(producer.program.store.shape) // block)
+        )
 
     for phase in plan.phases:
         selection = selected[phase.region_id]
@@ -1056,6 +1105,9 @@ def _emit_table_module(
             phase_units[phase.index] = (
                 -(-gemm_shape[0] // tile[0]) * -(-gemm_shape[1] // tile[1]) * splits
             )
+            gemm_variant_units[gemm_variant] = max(
+                gemm_variant_units.get(gemm_variant, 0), phase_units[phase.index]
+            )
             phase_records.append(
                 PhaseEmission(
                     phase.index,
@@ -1071,13 +1123,33 @@ def _emit_table_module(
                 )
             )
             continue
-        # The table kernel publishes KV valid lengths after the barrier that
-        # ends the attention's interval (see the phase loop below); without
-        # such a barrier the body publishes from a single CTA itself.
+        # A GEMV counting on decode attention in its interval: size its tiles
+        # to fit on the CTAs the attention leaves free, so no CTA runs both
+        # and its weight loads overlap the attention.
+        if (
+            phase.body.provider == "gemv"
+            and phase.counted
+            and gemv_interval_rows_enabled()
+            and selected[phase.counted[0]].body.provider == "attention"
+        ):
+            producer_tiles = phase_tiles[phase_of_region[phase.counted[0]].index]
+            free = plan.launch.grid_size - producer_tiles
+            if free * 2 >= plan.launch.grid_size:
+                rows = interval_gemv_rows([selection.program.store.shape[1]], free)
+                if rows is not None and rows > selection.body.tiles.cta_shape[1]:
+                    selection = replace(selection, body=gemv_with_rows(selection.body, rows))
+                    selected[phase.region_id] = selection
+        counting: dict[str, Any] = {}
+        if phase.index in wait_blocks:
+            counting["wait_block"] = wait_blocks[phase.index]
+        if phase.index in publish_bases and phase.body.provider == "gemv":
+            counting["publish_tile"] = True
+        if phase.index in head_publish_bases:
+            counting["publish_heads"] = True
         generated = _generate_device_body(
             selection,
-            defer_length_publish=phase.index in deferred_publishes,
             workers=plan.launch.grid_size,
+            **counting,
         )
         scratch_floats = getattr(generated, "phase_floats", 0)
         scratch_counters = getattr(generated, "phase_counters", 0)
@@ -1085,6 +1157,10 @@ def _emit_table_module(
             phase_scratch[phase.index] = (scratch_floats, scratch_counters)
         if generated.__dataclass_fields__.get("scratch_elements") is not None:
             scratch_elements[phase.index] = generated.scratch_elements
+        elif selection.body.scratch.size_bytes > phase.body.scratch.size_bytes:
+            widened_scratch[phase.index] = -(
+                -selection.body.scratch.size_bytes // DTYPE_BYTES[selection.program.accumulator_dtype]
+            )
         step = generated.work_step
         body_symbol, body_variant_id = body_variant(
             generated, (phase.body.provider, phase.body.name, generated.source), step
@@ -1113,13 +1189,6 @@ def _emit_table_module(
                 _tensor_name(tensor_arguments, selection.outputs[0], phase.region_id, "output"),
             )
         )
-        if phase.index in deferred_publishes:
-            length_value = next(
-                load.value_id
-                for load in selection.program.loads
-                if load.id == "attention:valid_length"
-            )
-            length_publishes[phase.index] = slots[program_input_ids.index(length_value)]
         calls: list[tuple[str, tuple[int, ...], Any, int]] = [
             (body_symbol, tuple(slots), generated, step)
         ]
@@ -1210,8 +1279,25 @@ def _emit_table_module(
                         f"                ({tensors},),",
                         f"                {scratch_name if call_index == 0 else 'None'},",
                         (
-                            "                (phase_floats, phase_counters, "
-                            "phase_table[phase, 4], phase_table[phase, 5]),"
+                            "                (phase_counters, phase_table[phase, 4], phase_table[phase, 5]),"
+                            if call_index == 0
+                            and (
+                                phase.index in wait_blocks
+                                or (phase.index in publish_bases and phase.body.provider == "gemv")
+                            )
+                            else "                (phase_floats, phase_counters, "
+                            "phase_table[phase, 4], phase_table[phase, 5]"
+                            + (
+                                ", phase_table[phase, " + _HEAD_PUBLISH_COLUMN + "]"
+                                if call_index == 0 and phase.index in head_publish_bases
+                                else ""
+                            )
+                            + (
+                                ", _attention_staging"
+                                if getattr(call_generated, "staging", False)
+                                else ""
+                            )
+                            + "),"
                             if getattr(call_generated, "phase_floats", 0)
                             or getattr(call_generated, "phase_counters", 0)
                             else "                None,"
@@ -1267,18 +1353,94 @@ def _emit_table_module(
             counter_count = max(counter_count, counter_offset)
         if phase.barrier is not None:
             float_offset, counter_offset = 0, STALL_COUNTER_SLOTS + wait_counters
+    def _spread_split(spec, gemm_variant) -> bool:
+        """Whether the variant takes the spread split-K fixup."""
+        return bool(
+            split_spread_enabled()
+            and spec["splits"] > 1
+            and spec["swap_ab"]
+            and not spec["paired"]
+            # Every split waits on its tile's others: one wave of items.
+            and gemm_variant_units.get(gemm_variant, 0) <= plan.launch.grid_size
+        )
+
+    # Folded norms (schedule._fold_norms): the norm phase runs no tiles; its
+    # producer GEMM's epilogue (mode 1) writes BF16(h * w) where the norm's
+    # output lives and per-token sums of squares into FP32 slots of its own,
+    # past every interval's phase scratch; its consumers (mode 2) read them.
+    fold_rows: dict[int, tuple[int, int, int]] = {}
+    fold_slots: dict[int, tuple[int, int]] = {}
+    fold_shapes: set[tuple[int, float]] = set()
+    norms = norm_semantics(plan.selection.graph if plan.selection is not None else None)
+    for index, phase in enumerate(plan.phases):
+        if not phase.folded:
+            continue
+        phase_units[phase.index] = 0
+        phase_tiles[index] = 0
+        producer = phase_of_region[phase.folded]
+        consumers = fold_consumers(plan.phases, phase.region_id)
+        if producer.index in fold_rows or any(c.index in fold_rows for c in consumers):
+            raise UnsupportedCodegen(f"phase {producer.index} folds more than one norm")
+        semantics = norms[phase.region_id]
+        fold_shapes.add((semantics.width, semantics.epsilon))
+        # One slot per token for each 64-feature output tile: a spread
+        # producer's splits take whole tokens (_spread_tokens).
+        count = -(-semantics.width // 64)
+        rows = producer.body.tiles.cta_shape[0]
+        fold_rows[producer.index] = (1, float_elements, count)
+        for consumer in consumers:
+            fold_rows[consumer.index] = (2, float_elements, count)
+        float_elements += rows * count
+        fold_slots[producer.index] = (
+            _tensor_argument_index(
+                tensor_arguments,
+                _tensor_name(tensor_arguments, semantics.weight, phase.region_id, "input"),
+            ),
+            _tensor_argument_index(
+                tensor_arguments,
+                _tensor_name(tensor_arguments, selected[phase.region_id].outputs[0], phase.region_id, "output"),
+            ),
+        )
+    if len(fold_shapes) > 1:
+        raise UnsupportedCodegen(f"folded norms of several widths or epsilons: {sorted(fold_shapes)}")
+    fold_variants = {gemm_rows[gemm_of_phase[index]][0] for index in fold_rows}
+    # The producer's slots sit after every GEMM row's own resolved slots.
+    fold_slot_column = GEMM_PHASE_SLOT_COLUMN + max(gemm_resolved_columns.values(), default=0)
+    for index, (weight_slot, folded_slot) in fold_slots.items():
+        row = phase_rows[index]
+        row = row + (0,) * (6 + fold_slot_column - len(row))
+        phase_rows[index] = (*row[: 6 + fold_slot_column], weight_slot, folded_slot, *row[6 + fold_slot_column :])
+        gemm_resolved_columns[index] = fold_slot_column - GEMM_PHASE_SLOT_COLUMN + 2
     # Counted GEMM rows: column 4 is the mode (1 publishes per output tile,
     # 2 waits per K tile), column 5 the counter base. Unsplit GEMM rows use
-    # neither column otherwise.
+    # neither column otherwise. A split-K consumer's columns 4 and 5 locate
+    # its partials, so its mode and base go in two trailing columns
+    # (_SPLIT_WAIT_COLUMN).
+    split_waits = {
+        phase.index: gemm_wait_bases[phase.index]
+        for phase in plan.phases
+        if phase.index in gemm_wait_bases and split_k(phase.body) > 1
+    }
+    split_wait_variants = {
+        gemm_rows[gemm_of_phase[index]][0] for index in split_waits
+    }
     for index, phase in enumerate(plan.phases):
-        if phase.index in publish_bases and phase.index in gemm_wait_bases:
+        if phase.index in publish_bases and (
+            phase.index in gemm_wait_bases or phase.index in gemv_wait_bases
+        ):
             raise UnsupportedCodegen(f"phase {phase.index} would both publish and wait")
         if phase.index in publish_bases:
             row = phase_rows[index]
             phase_rows[index] = (*row[:4], 1, publish_bases[phase.index], *row[6:])
-        if phase.index in gemm_wait_bases:
+        if phase.index in gemm_wait_bases and phase.index not in split_waits:
             row = phase_rows[index]
             phase_rows[index] = (*row[:4], 2, gemm_wait_bases[phase.index], *row[6:])
+        if phase.index in gemv_wait_bases:
+            # A GEMV has no phase scratch, so its columns 4 and 5 are free.
+            row = phase_rows[index]
+            if row[4] or row[5]:
+                raise UnsupportedCodegen(f"counted GEMV phase {phase.index} has phase scratch")
+            phase_rows[index] = (*row[:4], 2, gemv_wait_bases[phase.index], *row[6:])
 
     # Phases in one barrier interval run concurrently, so each starts where the
     # previous phase's tiles ended. Recompute phases run every tile on every
@@ -1315,34 +1477,55 @@ def _emit_table_module(
     # X1.1/X1.2: a producer warp loads every GEMM's weights into one
     # persistent page ring (HopperWgmmaGemmPersistentKernel.ring_pages). It
     # needs swapAB decode GEMMs whose stages are 64-row weight pages and
-    # 16-row activation slots, without split-K; weight streaming is the
-    # older, mutually exclusive way to load ahead. The producer is a whole
-    # warpgroup: ptxas budgets registers per warpgroup, so one extra warp
-    # would cap every thread at 168 registers; setmaxnreg moves them to the
-    # body warpgroups instead (_split_roles).
+    # activation slots of one token tile (ring_token_rows), split-K or not;
+    # weight streaming is the older, mutually exclusive way to load ahead.
+    # The producer is a whole warpgroup: ptxas budgets registers per
+    # warpgroup, so one extra warp would cap every thread at 168 registers;
+    # setmaxnreg moves them to the body warpgroups instead (_split_roles).
+    token_rows = {tile[1] for tile in gemm_kernel_tiles.values()}
     producer = (
         has_gemm
         and not streaming
         and producer_warp_enabled()
         and plan.launch.threads_per_block % 128 == 0
         and plan.launch.threads_per_block <= 256
+        and len(token_rows) == 1
+        and next(iter(token_rows)) in ring_token_rows()
         and all(
-            spec["splits"] == 1
+            (spec["splits"] == 1 or ring_split_enabled())
             and spec["swap_ab"]
-            and gemm_kernel_tiles[variant] == ((128, 16) if spec["paired"] else (64, 16))
+            and gemm_kernel_tiles[variant][0] == (128 if spec["paired"] else 64)
             for variant, spec in gemm_variant_specs.items()
         )
     )
+    ring_rows = next(iter(token_rows), 16)
+    # A page: 64 weight rows and a B slot of the token rows; the epilogue's
+    # four 64 x min(32, rows) BF16 stages (_sm90_compute_tile_shape_or_override).
+    ring_page_bytes = (64 * 64 + ring_rows * 64) * 2
+    ring_epilogue_bytes = 4 * 64 * min(32, ring_rows) * 2
+    # A folded norm's producer stages a 64-feature tile of FP32 squares there.
+    if fold_variants and ring_epilogue_bytes < 64 * ring_rows * 4:
+        raise UnsupportedCodegen("the epilogue stages cannot hold a folded norm's squares")
     ring_pages = 0
     if producer:
+        # The ring keeps GEMM state in shared memory across phases, so every
+        # body gets the scratch its widened config uses: widening to the
+        # launch's CTA adds a statistic and a head-dim row per warp to decode
+        # attention, and sized by the plan body its chunk scores overran into
+        # the ring's mbarriers (Llama-3.2-1B decode, batch 32 and 64, 2,048
+        # cached tokens: illegal instruction).
+        # shortcut: kernels without the ring keep the plan body's size; the
+        # overrun lands in phase-local GEMM storage. Size them too once such
+        # a kernel keeps GEMM state across phases (weight streaming's tag).
+        ring_scratch = {**scratch_elements, **widened_scratch}
         # As many pages as shared memory holds next to the generic bodies'
         # scratch, up to MEGABAKE_RING_PAGES (X1.0: the gain saturates at
         # 20-24 pages of 8 KiB); below 8 pages the producer cannot run ahead.
         target = plan.selection.target
         budget = target.max_shared_memory_per_cta if target is not None else 227 * 1024
         free = budget - _generic_scratch_bytes(
-            _representative_scratch_plan(plan, representative_phases), scratch_elements
-        ) - 1024 - 1024 - 4 * 64 * 16 * 2
+            _representative_scratch_plan(plan, representative_phases), ring_scratch
+        ) - 1024 - 1024 - ring_epilogue_bytes
         # The staging planner sizes the ring from the plan and the device
         # tree (plan.mapping). Without a mapping, on a tree that was not
         # measured, or with MEGABAKE_RING_PAGES set, the fixed count applies.
@@ -1356,9 +1539,11 @@ def _emit_table_module(
             if staging is not None and not ring_pages_forced()
             else producer_ring_pages()
         )
-        ring_pages = min(wanted, free // ((64 * 64 + 16 * 64) * 2)) // 2 * 2
+        ring_pages = min(wanted, free // ring_page_bytes) // 2 * 2
         if ring_pages < 8 or (staging is not None and not staging.producer):
             producer, ring_pages = False, 0
+        else:
+            scratch_elements = ring_scratch
     if gemm_wait_bases and not ring_pages:
         raise UnsupportedCodegen(
             "counted GEMMs wait in the ring-mode B loader; set MEGABAKE_COUNTED_GEMM=0"
@@ -1385,6 +1570,14 @@ def _emit_table_module(
             + (f"    epilogues=({epilogues}),\n" if kinds else "")
             + ("    paired=True,\n" if spec["paired"] else "")
             + (f"    ring_pages={ring_pages},\n" if ring_pages else "")
+            + ("    split_spread=True,\n" if _spread_split(spec, gemm_variant) else "")
+            + (
+                f"    fold=True,\n    fold_width={next(iter(fold_shapes))[0]},\n"
+                f"    fold_eps={next(iter(fold_shapes))[1]!r},\n"
+                f"    fold_slots={max(count for _, _, count in fold_rows.values())},\n"
+                if gemm_variant in fold_variants
+                else ""
+            )
             + (
                 f"    stream_stages={WEIGHT_STREAM_STAGES},\n"
                 if gemm_variant in streamed_variants
@@ -1477,27 +1670,34 @@ def _emit_table_module(
                 *(
                     ["                publish=(phase_counters, phase_table[phase, 4], phase_table[phase, 5]),"]
                     if publish_bases and spec["splits"] == 1
+                    else [
+                        "                publish=(phase_counters, phase_table[phase, "
+                        + _SPLIT_WAIT_COLUMN
+                        + "], phase_table[phase, "
+                        + _SPLIT_WAIT_COLUMN
+                        + " + 1]),"
+                    ]
+                    if gemm_variant in split_wait_variants
+                    else []
+                ),
+                *(
+                    [
+                        "                fold_state=lambda: (",
+                        f"                    phase_table[phase, {_FOLD_COLUMN}],",
+                        "                    phase_floats,",
+                        f"                    phase_table[phase, {_FOLD_COLUMN} + 1],",
+                        f"                    phase_table[phase, {_FOLD_COLUMN} + 2],",
+                        f"                    _slot_address(addresses, phase, {fold_slot_column}),",
+                        f"                    _slot_address(addresses, phase, {fold_slot_column + 1}),",
+                        "                ),",
+                    ]
+                    if gemm_variant in fold_variants
                     else []
                 ),
                 "            )",
             ],
         )
 
-    for index, length_slot in length_publishes.items():
-        closing = next(
-            (
-                position
-                for position in range(index, len(plan.phases))
-                if plan.phases[position].barrier is not None
-            ),
-            None,
-        )
-        if closing is None or phase_rows[closing][3] != 0:
-            raise UnsupportedCodegen(
-                f"KV length of phase {index} has no grid barrier of its own to follow"
-            )
-        row = phase_rows[closing]
-        phase_rows[closing] = (*row[:3], length_slot + 1, *row[4:])
     width = max(len(row) for row in phase_rows)
     # Barriers of one call get dense ordinals: the address barrier, the GEMM
     # descriptor barrier, then each phase barrier in order. Column 1 of a
@@ -1512,11 +1712,28 @@ def _emit_table_module(
     barrier_epochs = ordinal
     # Trailing columns: the phase's work units, then, with weight streaming,
     # the stream-table row its closing barrier streams weights from (0: none).
+    # The last column: an attention phase's head counter base (0: none).
+    head_publish_column = width + 1 + (1 if streaming else 0)
+    # With split-K consumers that count: their wait mode (2) and base.
+    split_wait_column = head_publish_column + 1
+    # With folded norms: the fold mode, slot base and slots per token.
+    fold_column = split_wait_column + (2 if split_waits else 0)
     phase_table = tuple(
         row
         + (0,) * (width - len(row))
         + (phase_units[plan.phases[index].index],)
         + ((stream_issues.get(index, 0),) if streaming else ())
+        + (head_publish_bases.get(plan.phases[index].index, 0),)
+        + (
+            (
+                (2, split_waits[plan.phases[index].index])
+                if plan.phases[index].index in split_waits
+                else (0, 0)
+            )
+            if split_waits
+            else ()
+        )
+        + (fold_rows.get(plan.phases[index].index, (0, 0, 0)) if fold_rows else ())
         for index, row in enumerate(phase_rows)
     )
     # Resolved slot addresses: the slot behind each phase's tensor column
@@ -1569,8 +1786,8 @@ def _emit_table_module(
         shared_memory_bytes = (
             (
                 # Ring: mbarriers in the first KiB, then the A pages, B slots
-                # and the epilogue's four 64x16 BF16 stages.
-                1024 + ring_pages * (64 * 64 + 16 * 64) * 2 + 4 * 64 * 16 * 2
+                # and the epilogue stages.
+                1024 + ring_pages * ring_page_bytes + ring_epilogue_bytes
                 if ring_pages
                 else table_gemm_shared_bytes(
                     tuple(gemm_kernel_tiles.values()), next(iter(gemm_scratch_bytes))
@@ -1596,7 +1813,9 @@ def _emit_table_module(
     dispatch = "\n".join(
         f"            if variant == {runner_id}:\n" + "\n".join("    " + line for line in lines)
         for runner_id, _, lines in runner_variants.values()
-    )
+    ).replace(_HEAD_PUBLISH_COLUMN, str(head_publish_column)).replace(
+        _SPLIT_WAIT_COLUMN, str(split_wait_column)
+    ).replace(_FOLD_COLUMN, str(fold_column))
     # Per-call boundary addresses arrive through a host-mapped ring of
     # buffers whose base never changes; the call counter selects this call's
     # entry, whose first word repeats the counter. The first CTA checks it and
@@ -1677,6 +1896,19 @@ def _emit_table_module(
         if has_gemm
         else ""
     )
+    # Decode attention stages key and value rows in the ring's B slots and
+    # epilogue stages: only a GEMM phase's B loader and epilogue write them,
+    # and the producer warp fills only A pages, so outside GEMM phases they
+    # are free (attention.py, ATTENTION_STAGING_SYMBOL).
+    # The epilogue stages (sC) follow the B slots and are free there too.
+    attention_staging_bytes = (
+        ring_pages * ring_rows * 64 * 2 + ring_epilogue_bytes if ring_pages else 0
+    )
+    attention_staging = (
+        "    _attention_staging = _gemm_scratch.sB.data_ptr()\n"
+        if attention_staging_bytes
+        else "    _attention_staging = None\n"
+    )
     gemm_scratch = (
         (
             "    _gemm_scratch = cutlass.utils.SmemAllocator().allocate(\n"
@@ -1755,6 +1987,12 @@ def _emit_table_module(
             f"phase_table[phase, {width + 1}]", sorted(streamed_variants), stall_timeout
         )
     )
+    if _cta_arrival_stamps(len(plan.phases)) and not streaming and stall_inject is None:
+        # CTA timer build: the same barrier, with its arrival stamped.
+        phase_barrier = (
+            f"            {_cta_timer_arrive(len(plan.phases))}\n"
+            f"            {_grid_barrier('_ordinal + phase_table[phase, 1]', 'phase', stall_timeout, wait_only=True)}\n"
+        )
     phase_table_width = len(phase_table[0])
     gemm_import = (
         "from megabake.bodies.cuda.sm90.gemm import (\n"
@@ -1781,16 +2019,26 @@ from megabake.runtime import (
     counting_grid_arrive,
     counting_grid_barrier,
     counting_grid_wait,
+    cp_async_shared,
+    bits_to_f32,
+    f32_to_bits,
+    ldmatrix_x4,
+    mma_bf16_16816,
+    pack_bf16x2,
     poll_at_least,
     prefetch_l1,
     publish_stall_base,
     stall_base_from_counters,
     prefetch_tensormap,
+    stamped_grid_arrive,
     trap_if,
 )
 {gemm_import}
 {chr(10).join(epilogue_definitions)}
 {chr(10).join(gemm_definitions)}
+
+# Shared bytes decode attention may stage rows in (the ring's B slots).
+{ATTENTION_STAGING_SYMBOL} = {attention_staging_bytes}
 
 
 @cute.jit
@@ -1848,7 +2096,7 @@ def megabake_kernel(
     _ordinal = _call * cutlass.Int32({barrier_epochs})
     # Stall records (X0.3) go to the pinned tail of the dynamic-address ring.
     _stall_base = dynamic_addresses + cutlass.Int64({DYNAMIC_ADDRESS_RING * ring_words * 8})
-{_prelude_allocations(scratch_prelude) + gemm_scratch + _ROLE_SPLIT + _prelude_rest(scratch_prelude) if producer else scratch_prelude + chr(10) + gemm_scratch}
+{_prelude_allocations(scratch_prelude) + gemm_scratch + attention_staging + _ROLE_SPLIT + _prelude_rest(scratch_prelude) if producer else scratch_prelude + chr(10) + gemm_scratch + attention_staging}
 {"".join(body_definitions)}
     # Publish this call's boundary addresses before any phase reads them.
     if _block == 0:
@@ -1880,25 +2128,11 @@ def megabake_kernel(
             # Later TMA reads in this interval see the generic-proxy writes.
             cute.arch.fence_proxy("async.global")
 {_descriptor_prefetch(runner_variants, paired_variants, len(plan.phases))}{_cta_timer_stamp("1 + 2 * phase", "        ", synchronize=True)}        if phase_table[phase, 1] != 0:
-{phase_barrier}{_phase_timer_stamp("phase", "            ")}            # Every reader of this interval's KV valid length has finished.
-            if phase_table[phase, 3] != 0:
-                if _block == 0:
-                    if _thread == 0:
-                        _length = cute.make_tensor(
-                            cute.make_ptr(
-                                cutlass.Int32,
-                                addresses[phase_table[phase, 3] - 1],
-                                cute.AddressSpace.gmem,
-                                assumed_align=4,
-                            ),
-                            cute.make_layout(1),
-                        )
-                        _length[0] = _length[0] + cutlass.Int32(1)
-        else:
+{phase_barrier}{_phase_timer_stamp("phase", "            ")}        else:
             # Independent phases share a barrier interval; the CTA still
             # synchronizes before the next body reuses its shared scratch.
             cute.arch.sync_threads()
-{_cta_timer_stamp("2 + 2 * phase", "        ")}
+{_cta_timer_stamp("2 + 2 * phase", "        ", ordered=True)}
 
 @cute.jit
 def launch(
@@ -1998,6 +2232,12 @@ def launch(
     )
     return source, launch_metadata, _source_map(source, plan, phase_records)
 
+
+# Placeholder in runner lines for the phase table's head-publish column,
+# whose index is known only once every row is.
+_HEAD_PUBLISH_COLUMN = "__HEAD_PUBLISH_COLUMN__"
+_SPLIT_WAIT_COLUMN = "__SPLIT_WAIT_COLUMN__"
+_FOLD_COLUMN = "__FOLD_COLUMN__"
 
 # Table GEMM rows: variant, A, B, C, bias + 1, the second A slot + 1, the
 # fused epilogue kind (0: plain), then the slots of that epilogue's tensors.
@@ -2327,19 +2567,43 @@ def _descriptor_prefetch(runner_variants, paired_variants, phases: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _cta_timer_stamp(offset: str, indent: str, *, synchronize: bool = False) -> str:
+def _cta_timer_stamp(
+    offset: str, indent: str, *, synchronize: bool = False, ordered: bool = False
+) -> str:
     """This CTA records a stamp at ``offset`` within its own timer row.
 
     ``synchronize`` first waits for every thread of the CTA, so a stamp taken
-    after a body covers all of its warps."""
+    after a body covers all of its warps. ``ordered`` (implied by
+    ``synchronize``) is for a stamp that follows a CTA sync: bar.sync is
+    BAR.SYNC.DEFER_BLOCKING, so a timer read right after it runs as soon as
+    thread 0 arrives, before the other warps do; only the next memory
+    instruction waits. A CTA fence first makes the stamp the sync's release
+    (docs/decode-dataflow-plan.md §8.2)."""
     if not CTA_TIMER:
         return ""
     return (
         (f"{indent}cute.arch.sync_threads()\n" if synchronize else "")
         + f"{indent}if _thread == 0:\n"
-        f"{indent}    ready[workers + {2 + GRID_TIMER_SLOTS} + _block * {CTA_TIMER_STRIDE} + {offset}] = (\n"
+        + (f"{indent}    cute.arch.fence_acq_rel_cta()\n" if synchronize or ordered else "")
+        + f"{indent}    ready[workers + {2 + GRID_TIMER_SLOTS} + _block * {CTA_TIMER_STRIDE} + {offset}] = (\n"
         f"{indent}        cute.arch.globaltimer_lo()\n"
         f"{indent}    )\n"
+    )
+
+
+def _cta_arrival_stamps(phases: int) -> bool:
+    """Whether the CTA timer row has room for two arrival stamps per phase
+    after its done/left pairs and phase-start stamps."""
+    return CTA_TIMER and 5 * phases + 1 <= CTA_TIMER_STRIDE
+
+
+def _cta_timer_arrive(phases: int) -> str:
+    """A phase barrier's arrival that stamps, per phase, when the CTA has
+    synchronized (slot 1 + 4n + phase) and when its arrival reduction has
+    issued (slot 1 + 3n + phase); see ``runtime.stamped_grid_arrive``."""
+    return (
+        f"stamped_grid_arrive(ready, workers, workers + {2 + GRID_TIMER_SLOTS} + _block * {CTA_TIMER_STRIDE}, "
+        f"{1 + 4 * phases} + phase, {1 + 3 * phases} + phase)"
     )
 
 
@@ -2488,16 +2752,17 @@ def _widened_selection(selection: SelectedBody, threads: int) -> SelectedBody:
 def _generate_device_body(
     selection: SelectedBody,
     *,
-    defer_length_publish: bool = False,
     workers: int | None = None,
+    **counting: Any,
 ):
     """``workers`` is given for table launches, whose bodies may split work
-    across CTAs through phase scratch."""
+    across CTAs through phase scratch. ``counting`` holds a counted phase's
+    options (``wait_block`` for GEMVs, ``publish_heads`` for attention)."""
     return provider(selection.body.provider).emit(
         selection.program,
         selection.body,
-        defer_length_publish=defer_length_publish,
         workers=workers,
+        **counting,
     )
 
 
@@ -2907,6 +3172,7 @@ def _source_map(
                 or "counting_grid_barrier(ready, workers, _ordinal + phase_table[phase, 1])" in line
                 or "checked_grid_barrier(ready, workers, _ordinal + phase_table[phase, 1]," in line
                 or "counting_grid_arrive(ready, workers)" in line
+                or "stamped_grid_arrive(ready, workers," in line
             )
             entries.append(
                 SourceMapEntry(

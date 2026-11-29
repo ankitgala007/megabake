@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import re
 
+import pytest
 import torch
 
 from megabake import (
@@ -100,19 +101,20 @@ def test_task31_builds_and_emits_complete_smollm_architecture_plan(tmp_path):
     assert generated.source_map_path.exists()
 
 
+def _decode_args(model, layers: int, capacity: int = 4, factory=torch.empty):
+    """A decode step's inputs: one token, its position, every layer's K/V caches."""
+    shape = model.cache_shape(capacity)
+    return (
+        factory(1, 1, dtype=torch.int64),
+        factory(1, 1, dtype=torch.int64),
+        *(factory(*shape, dtype=torch.bfloat16) for _ in range(2 * layers)),
+    )
+
+
 def test_task31_builds_and_emits_stateful_smollm_decode_plan(tmp_path):
     torch.manual_seed(31)
     model = StatefulSmolLMArchitecture(layers=2, device="cpu", dtype=torch.bfloat16)
-    input_ids = torch.empty(1, 1, dtype=torch.int64, device="cpu")
-    position_ids = torch.empty(1, 1, dtype=torch.int64, device="cpu")
-    key_caches = tuple(
-        torch.empty(1, 4, 3, 64, dtype=torch.bfloat16, device="cpu") for _ in range(2)
-    )
-    value_caches = tuple(
-        torch.empty(1, 4, 3, 64, dtype=torch.bfloat16, device="cpu") for _ in range(2)
-    )
-    valid_lengths = tuple(torch.empty(1, dtype=torch.int32, device="cpu") for _ in range(2))
-    args = (input_ids, position_ids, *key_caches, *value_caches, *valid_lengths)
+    args = _decode_args(model, 2)
     exported = torch.export.export(model, args)
     capture = capture_exported_program(
         exported,
@@ -122,13 +124,25 @@ def test_task31_builds_and_emits_stateful_smollm_decode_plan(tmp_path):
     )
 
     graph = form_regions(canonicalize_semantics(import_fx(capture.graph, capture.context)))
+    # Every op lowers: the caches' index_copy_ scatters and plain SDPA alike.
+    assert all(operation.tensor_program is not None for operation in graph.ops.values())
 
     selection = select_bodies(graph, _target(), SelectionPolicy(mode="decode"))
     assert selection.unsupported_regions == ()
     plan = assign_storage(make_phase_schedule(selection, derive_dependencies(selection)))
     verify_plan(plan)
-    assert len(plan.storage.state) == 2
-    assert all(state.capacity == 4 for state in plan.storage.state)
+    # Each layer's two caches are boundary state, written in place; the
+    # parameters and the position stay read-only inputs.
+    states = [binding for binding in plan.storage.bindings if binding.kind == "state"]
+    assert len(states) == 4
+    assert all(graph.values[b.value_id].shape == model.cache_shape(4) for b in states)
+    # Each attention reads at most the keys its mask shows: a bounded slice
+    # of its 4-slot cache.
+    attentions = [s.program for s in selection.selections if s.program.family == "attention"]
+    assert len(attentions) == 2
+    assert all(
+        read.capacity == 4 for program in attentions for read in program.bounded_reads
+    )
 
     generated = emit_cute(plan, tmp_path)
     ast.parse(generated.source)
@@ -179,19 +193,14 @@ def test_task31_plan_search_restores_state_between_runs():
     from megabake.compiler import _StateSnapshot
 
     model = StatefulSmolLMArchitecture(layers=1, device="cpu", dtype=torch.bfloat16)
-    args = (
-        torch.zeros(1, 1, dtype=torch.int64),
-        torch.zeros(1, 1, dtype=torch.int64),
-        torch.zeros(1, 4, 3, 64, dtype=torch.bfloat16),
-        torch.zeros(1, 4, 3, 64, dtype=torch.bfloat16),
-        torch.zeros(1, dtype=torch.int32),
-    )
+    args = _decode_args(model, 1, factory=torch.zeros)
     capture = capture_exported_program(torch.export.export(model, args), args=args, model=model)
     graph = canonicalize_semantics(import_fx(capture.graph, capture.context))
     graph_inputs = capture.binding_values(args)
     snapshot = _StateSnapshot.create(graph, graph_inputs)
 
-    assert len(snapshot.pairs) == 3
+    # The two caches the step writes in place; the position stays an input.
+    assert len(snapshot.pairs) == 2
     for private, _ in snapshot.pairs:
         assert not any(private is value for value in graph_inputs)
         private.add_(1)
@@ -207,12 +216,7 @@ def _table_decode_plan(monkeypatch, counted: str):
     monkeypatch.setenv("MEGABAKE_COUNTED_GEMM", counted)
     torch.manual_seed(31)
     model = StatefulSmolLMArchitecture(layers=2, device="cpu", dtype=torch.bfloat16)
-    args = (
-        torch.empty(1, 1, dtype=torch.int64),
-        torch.empty(1, 1, dtype=torch.int64),
-        *(torch.empty(1, 4, 3, 64, dtype=torch.bfloat16) for _ in range(4)),
-        *(torch.empty(1, dtype=torch.int32) for _ in range(2)),
-    )
+    args = _decode_args(model, 2)
     capture = capture_exported_program(
         torch.export.export(model, args), args=args, model=model, model_name=SMOLLM_MODEL_NAME
     )
@@ -246,3 +250,43 @@ def test_task31_down_projection_counts_on_its_gate_up(monkeypatch):
     assert not any(phase.counted for phase in baseline.phases)
     barriers = lambda p: sum(phase.barrier is not None for phase in p.phases)  # noqa: E731
     assert barriers(baseline) == barriers(plan) + 2
+
+
+@pytest.mark.parametrize(("paired", "gate_up"), [("1", "gemv"), ("0", "g0_range")])
+def test_task31_gemv_projections_count_on_attention_and_gate_up(monkeypatch, paired, gate_up):
+    # With GEMV bodies, each layer's o projection waits on its attention's
+    # head counters and its down projection on its gate.up tile counters:
+    # a paired GEMV's (MEGABAKE_GEMV_PAIRED=1) or else the tensor-core GEMM's.
+    monkeypatch.delenv("MEGABAKE_GEMV", raising=False)
+    monkeypatch.setenv("MEGABAKE_GEMV_PAIRED", paired)
+    monkeypatch.setenv("MEGABAKE_COUNTED_GEMV", "1")
+    plan = _table_decode_plan(monkeypatch, "1")
+    by_region = {phase.region_id: phase for phase in plan.phases}
+    counted = [phase for phase in plan.phases if phase.counted and phase.body.provider == "gemv"]
+    producers = sorted(by_region[phase.counted[0]].body.provider for phase in counted)
+    assert producers == sorted(["attention", "attention", gate_up, gate_up])
+    if gate_up == "gemv":
+        assert all(
+            "_paired" in by_region[phase.counted[0]].body.name
+            for phase in counted
+            if by_region[phase.counted[0]].body.provider == "gemv"
+        )
+    for phase in counted:
+        assert plan.phases[phase.index - 1].barrier is None
+    monkeypatch.setenv("MEGABAKE_COUNTED_GEMV", "0")
+    baseline = _table_decode_plan(monkeypatch, "1")
+    assert not any(phase.counted and phase.body.provider == "gemv" for phase in baseline.phases)
+    barriers = lambda p: sum(phase.barrier is not None for phase in p.phases)  # noqa: E731
+    assert barriers(baseline) == barriers(plan) + 4
+
+
+def test_task31_norm_loads_its_weight_before_the_reduction(monkeypatch, tmp_path):
+    # The RMS norm's output loop reads x and the norm weight, which the
+    # reduction does not feed: they are issued before it, one memory round.
+    from megabake.codegen import emit_cute
+
+    plan = _table_decode_plan(monkeypatch, "1")
+    source = emit_cute(plan, tmp_path, table=True).source
+    body = source[source.index("One CTA tile per reduced row"):]
+    body = body[: body.index("cute.arch.sync_threads()", body.index("warp_partial"))]
+    assert body.index("post_load_1_0 =") < body.index("for reduction_index in")

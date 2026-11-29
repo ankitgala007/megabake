@@ -28,7 +28,7 @@ from .codegen import GEMM_SECOND_A_COLUMN, GeneratedCuTeModule, emit_cute
 from .diagnostics import CompilerDiagnostic, CompilerError
 from .frontend import CaptureContext, PreparedFX
 from .graph import ComputeGraph, import_fx
-from .ir import DataIndex, TensorProgram
+from .ir import DataIndex
 from .lowering import canonicalize_semantics, semantic_coverage
 from .memory import distinct_workspace, verify_plan
 from .plan import (
@@ -247,6 +247,31 @@ class _TeacherForcedCheck:
         if not _outputs_identical(actual, rerun):
             return "outputs change when workspace is not reused"
         values = bound.megabake_runtime_state.values
+        # A folded norm (schedule._fold_norms) writes nothing of its own: its
+        # output's storage holds BF16(h * w), which its consumer GEMMs scale.
+        # Those consumers are checked against PyTorch's norm recomputed from
+        # the materialized h.
+        folded = {phase.region_id for phase in plan.phases if phase.folded}
+        hidden = {
+            value_id
+            for selected in plan.selection.selections
+            if selected.region_id in folded
+            for value_id in selected.outputs
+        }
+        graph_values = plan.graph.values if plan.graph is not None else {}
+
+        def storage_of(value_id: str) -> str | None:
+            value = graph_values.get(value_id)
+            relation = getattr(value, "storage_relation", None)
+            return getattr(relation, "storage_id", None) or value_id
+
+        # Views of the folded output (a consumer's reshaped activation) too.
+        hidden_storage = {storage_of(value_id) for value_id in hidden}
+        values = {
+            key: value
+            for key, value in values.items()
+            if key not in hidden and storage_of(key) not in hidden_storage
+        }
         originals = {id(private): original for private, original in self.snapshot.pairs}
         nodes = list(self.prepared.graph.graph.nodes)
         placeholders = [node.name for node in nodes if node.op == "placeholder"]
@@ -260,6 +285,8 @@ class _TeacherForcedCheck:
         by_name = {node.name: node for node in nodes}
         order = {node.name: index for index, node in enumerate(nodes)}
         for selected in plan.selection.selections:
+            if selected.region_id in folded:
+                continue
             reason = _region_failure(
                 selected, values, inputs, state, by_name, order, self.prepared.graph
             )
@@ -864,6 +891,14 @@ def _max_active_clusters(generated: GeneratedCuTeModule) -> Any | None:
     return cutlass.utils.HardwareInfo().get_max_active_clusters(1)
 
 
+def is_capturable_table_launch(compiled_kernel: CompiledKernel | None) -> bool:
+    return (
+        compiled_kernel is not None
+        and compiled_kernel.event_schedule is None
+        and compiled_kernel.generated.launch.launch_policy == "megabake_cooperative_table"
+    )
+
+
 def bind_callable(
     compiled_kernel: CompiledKernel,
     context: CaptureContext,
@@ -906,8 +941,7 @@ def bind_callable(
     # (parameters, KV state) keep their validation.
     previous_inputs: list[Any] = []
 
-    def forward(*args: Any, **kwargs: Any) -> Any:
-        nonlocal state, next_epoch, previous_inputs
+    def full_graph_inputs(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> list[Any]:
         if kwargs:
             raise CompilerError(
                 CompilerDiagnostic(
@@ -923,9 +957,9 @@ def bind_callable(
             else pytree.tree_flatten(args)[0]
         )
         if len(runtime_values) == len(context.input_order):
-            full_inputs = list(runtime_values)
-        elif len(runtime_values) == len(runtime_positions):
-            full_inputs = [None] * len(context.input_order)
+            return list(runtime_values)
+        if len(runtime_values) == len(runtime_positions):
+            full_inputs: list[Any] = [None] * len(context.input_order)
             for position, value in zip(runtime_positions, runtime_values, strict=True):
                 full_inputs[position] = value
             for position in parameter_positions:
@@ -940,53 +974,102 @@ def bind_callable(
                         )
                     )
                 full_inputs[position] = value
-        else:
+            return full_inputs
+        raise CompilerError(
+            CompilerDiagnostic(
+                "callable-binding",
+                "expected "
+                f"{len(runtime_positions)} runtime arguments "
+                f"or {len(context.input_order)} graph arguments, "
+                f"got {len(runtime_values)}",
+                requirement="runtime argument count",
+            )
+        )
+
+    def bind_state(full_inputs: list[Any]) -> tuple[Mapping[str, torch.Tensor], Any, bool]:
+        """Bind this call's inputs, creating the runtime state on the first call.
+
+        Must hold ``runtime_lock``. Returns the input tensors, the active stream
+        and whether that stream is capturing a CUDA graph."""
+        nonlocal state, previous_inputs
+        input_tensors = _input_tensors(graph, full_inputs, previous_inputs)
+        previous_inputs = full_inputs
+        if state is None:
+            # Structural: every graph input is bound on every call.
+            _validate_data_indices(compiled_kernel.plan, input_tensors)
+        active_stream = torch.cuda.current_stream(next(iter(input_tensors.values())).device)
+        capturing = _stream_is_capturing(active_stream)
+        if capturing and not is_capturable_table_launch(compiled_kernel):
             raise CompilerError(
                 CompilerDiagnostic(
                     "callable-binding",
-                    "expected "
-                    f"{len(runtime_positions)} runtime arguments "
-                    f"or {len(context.input_order)} graph arguments, "
-                    f"got {len(runtime_values)}",
-                    requirement="runtime argument count",
+                    "CUDA graph capture requires a phase-scheduled table launch",
+                    requirement="table launch",
                 )
             )
-
-        with runtime_lock:
-            input_tensors = _input_tensors(graph, full_inputs, previous_inputs)
-            previous_inputs = full_inputs
-            if state is None:
-                # Structural: every graph input is bound on every call.
-                _validate_data_indices(compiled_kernel.plan, input_tensors)
-            active_stream = torch.cuda.current_stream(next(iter(input_tensors.values())).device)
-            capturing = _stream_is_capturing(active_stream)
-            if capturing and (
-                _graph_capture is None
-                or state is None
-                or compiled_kernel.event_schedule is not None
-                or compiled_kernel.generated.launch.launch_policy != "megabake_cooperative_table"
-            ):
+        if state is None:
+            if capturing:
+                # Creating the state allocates device memory, which a capture forbids.
                 raise CompilerError(
                     CompilerDiagnostic(
                         "callable-binding",
-                        "CUDA graph capture needs megabake.graphed and a table launch",
-                        requirement="graphed table launch",
+                        "CUDA graph capture needs the runtime state from an earlier "
+                        "uncaptured call (or megabake_prepare_runtime)",
+                        requirement="runtime state before capture",
                     )
                 )
-
-            if state is None:
-                ready = _initial_ready(compiled_kernel, active_stream.device)
-                state = _RuntimeState.create(
-                    compiled_kernel.plan,
-                    compiled_kernel.generated,
-                    input_tensors,
-                    max_active_clusters=compiled_kernel.max_active_clusters,
-                    ready=ready,
-                    work_iterators=compiled_kernel.work_iterators,
+            ready = _initial_ready(compiled_kernel, active_stream.device)
+            state = _RuntimeState.create(
+                compiled_kernel.plan,
+                compiled_kernel.generated,
+                input_tensors,
+                max_active_clusters=compiled_kernel.max_active_clusters,
+                ready=ready,
+                work_iterators=compiled_kernel.work_iterators,
+            )
+            forward.megabake_runtime_state = state
+        else:
+            state.rebind(input_tensors, full_inputs)
+            if capturing and state.static_upload_needed():
+                # Uploading the static tables allocates and copies from pageable
+                # host memory, neither of which a capture allows.
+                raise CompilerError(
+                    CompilerDiagnostic(
+                        "callable-binding",
+                        "the static device tables changed since the last uncaptured "
+                        "call; run one uncaptured call (or megabake_prepare_runtime) "
+                        "with these inputs before capturing",
+                        requirement="static tables before capture",
+                    )
                 )
-                forward.megabake_runtime_state = state
-            else:
-                state.rebind(input_tensors, full_inputs)
+        return input_tensors, active_stream, capturing
+
+    def prepare_runtime(*args: Any, **kwargs: Any) -> None:
+        """Bind ``args`` and allocate and upload everything a launch needs,
+        without launching: afterwards a CUDA graph can capture a call with
+        these inputs, and nothing is allocated during an external runner's
+        warm-up (cudagraph_trees routes warm-up allocations to its pool)."""
+        full_inputs = full_graph_inputs(args, kwargs)
+        with runtime_lock:
+            _, active_stream, capturing = bind_state(full_inputs)
+            if not capturing:
+                state.ensure_static_tables(cuda.CUstream(active_stream.cuda_stream))
+                state.snapshot_bindings()
+
+    def release_call_tensors() -> None:
+        """Drop references to the tensors of the last call (see
+        ``_RuntimeState.snapshot_bindings``)."""
+        nonlocal previous_inputs
+        with runtime_lock:
+            previous_inputs = []
+            if state is not None:
+                state.restore_bindings()
+
+    def forward(*args: Any, **kwargs: Any) -> Any:
+        nonlocal next_epoch
+        full_inputs = full_graph_inputs(args, kwargs)
+        with runtime_lock:
+            input_tensors, active_stream, capturing = bind_state(full_inputs)
 
             launches = 0
             uploads_before = state.address_table_uploads
@@ -1040,6 +1123,8 @@ def bind_callable(
             )
 
     forward.megabake_compiled = compiled_kernel
+    forward.megabake_prepare_runtime = prepare_runtime
+    forward.megabake_release_call_tensors = release_call_tensors
     forward.megabake_trace = trace
     forward.megabake_context = context
     forward.megabake_runtime_state = state
@@ -1155,18 +1240,9 @@ class _StateSnapshot:
 
     @classmethod
     def create(cls, graph: ComputeGraph, example_inputs: Sequence[Any]) -> _StateSnapshot:
+        # Every input the graph writes in place: in-place scatters into a KV
+        # cache, copy_ of a counter or of recurrent state alike.
         state_ids = {
-            value_id
-            for operation in graph.ops.values()
-            if isinstance(operation.tensor_program, TensorProgram)
-            for access in operation.tensor_program.state_accesses
-            for value_id in (
-                access.key_cache_value_id,
-                access.value_cache_value_id,
-                access.valid_length_value_id,
-            )
-        } | {
-            # Inputs written by in-place copies (recurrent and convolution state).
             value_id
             for operation in graph.ops.values()
             if operation.effects.get("mutates_inputs")
@@ -1928,7 +2004,6 @@ class _RuntimeState:
                     requirement="source graph",
                 )
             )
-        _validate_state_capacities(plan, input_tensors)
         device = next(iter(input_tensors.values())).device
         if ready is None:
             ready = make_ready(plan.launch.grid_size, device)
@@ -1996,6 +2071,70 @@ class _RuntimeState:
         """Account for one replay of a graph that captured this state's launch."""
         self._wrap_calls()
         self._calls += 1
+
+    def snapshot_bindings(self) -> None:
+        """Remember the current call bindings so ``restore_bindings`` can drop
+        every tensor later calls bound: an external CUDA-graph runner
+        (cudagraph_trees) passes tensors from its private pool, frees them
+        after the call and rejects any that stay alive without being an
+        output."""
+        rebind = self._table_rebind
+        self._binding_snapshot = (
+            self.input_tensors,
+            dict(self._values),
+            dict(self.outputs),
+            self._values_stale,
+            self.g0_tensors,
+            dict(self._g0_view_cache),
+            rebind,
+            None if rebind is None else list(rebind.inputs),
+            None if rebind is None or rebind.pointers is None else rebind.pointers.copy(),
+            None if self._slot_addresses is None else self._slot_addresses.copy(),
+            self._table_argument_cache,
+            self._packed_arguments,
+        )
+
+    def restore_bindings(self) -> None:
+        snapshot = getattr(self, "_binding_snapshot", None)
+        if snapshot is None:
+            return
+        (
+            self.input_tensors,
+            values,
+            outputs,
+            self._values_stale,
+            self.g0_tensors,
+            g0_view_cache,
+            rebind,
+            rebind_inputs,
+            pointers,
+            slot_addresses,
+            self._table_argument_cache,
+            self._packed_arguments,
+        ) = snapshot
+        self._values = dict(values)
+        self.outputs = dict(outputs)
+        self._g0_view_cache = dict(g0_view_cache)
+        self._table_rebind = rebind
+        if rebind is not None:
+            rebind.inputs = list(rebind_inputs)
+            rebind.pointers = None if pointers is None else pointers.copy()
+        self._slot_addresses = None if slot_addresses is None else slot_addresses.copy()
+
+    def begin_external_call(self) -> int:
+        """Before a call through an external CUDA-graph runner (cudagraph_trees)
+        that may replay a graph, record one, or run eagerly: restart the
+        counter if it would wrap, and return it for ``end_external_call``."""
+        self._wrap_calls()
+        return self._calls
+
+    def end_external_call(self, calls_before: int) -> None:
+        """Every call advances the device call counter once. An eager launch
+        (warm-up, or the runner falling back to eager) counts itself in
+        ``prepare_launch``; a replay, including the one right after a
+        recording, is counted here."""
+        if self._calls == calls_before:
+            self._calls += 1
 
     def poison_workspace(self, value: int = 0xE5) -> None:
         self.workspace_base.fill_(value)
@@ -2315,22 +2454,8 @@ class _RuntimeState:
                 )
         return tuple(arguments)
 
-    def _table_arguments(
-        self,
-        stream: cuda.CUstream,
-        *,
-        include_constants: bool = False,
-        ring: torch.Tensor | None = None,
-    ) -> tuple[Any, ...]:
-        """Kernel arguments of a table launch.
-
-        None of them changes between calls: per-call boundary addresses go
-        through the dynamic-address ring and barrier epochs come from the
-        device call counter. The same tuple is returned while the bound
-        tables and views are unchanged, so its packed form can be reused.
-        """
+    def _compute_addresses(self) -> np.ndarray:
         launch = self.generated.launch
-        device = self.ready.device
         if self._slot_addresses is None:
             for slot, argument in enumerate(launch.tensors):
                 if argument.layout is not None:
@@ -2350,7 +2475,6 @@ class _RuntimeState:
         if launch.gemm_table:
             self._check_gemm_alignment(addresses)
         if launch.resolved_slots:
-            # Each phase column's slot address follows the slot addresses.
             if self._resolved_index is None:
                 self._resolved_index = np.concatenate(
                     (
@@ -2359,6 +2483,43 @@ class _RuntimeState:
                     )
                 )
             addresses = addresses[self._resolved_index]
+        return addresses
+
+    def static_upload_needed(self) -> bool:
+        if self.generated.launch.launch_policy != "megabake_cooperative_table":
+            return False
+        if self._address_table is None or self._phase_table is None or self._phase_scratch is None:
+            return True
+        addresses = self._compute_addresses()
+        if self._dynamic_slot_indices is None:
+            self._dynamic_slot_indices = np.asarray(
+                self.generated.launch.dynamic_slots, dtype=np.int64
+            )
+        static_addresses = addresses.copy()
+        static_addresses[self._dynamic_slot_indices] = 0
+        return not np.array_equal(self._address_mirror, static_addresses)
+
+    def ensure_static_tables(self, stream: cuda.CUstream) -> None:
+        if self.generated.launch.launch_policy == "megabake_cooperative_table":
+            self._table_arguments(stream)
+
+    def _table_arguments(
+        self,
+        stream: cuda.CUstream,
+        *,
+        include_constants: bool = False,
+        ring: torch.Tensor | None = None,
+    ) -> tuple[Any, ...]:
+        """Kernel arguments of a table launch.
+
+        None of them changes between calls: per-call boundary addresses go
+        through the dynamic-address ring and barrier epochs come from the
+        device call counter. The same tuple is returned while the bound
+        tables and views are unchanged, so its packed form can be reused.
+        """
+        launch = self.generated.launch
+        device = self.ready.device
+        addresses = self._compute_addresses()
         if self._dynamic_slot_indices is None:
             self._dynamic_slot_indices = np.asarray(launch.dynamic_slots, dtype=np.int64)
         dynamic_slots = self._dynamic_slot_indices
@@ -2518,7 +2679,8 @@ class _RuntimeState:
             ring[:, 0] = -1
             ring[:, 1:] = torch.from_numpy(self._pending_dynamic_addresses)
             self._graph_rings.append(ring)
-            _graph_capture.append(self)
+            if _graph_capture is not None:
+                _graph_capture.append(self)
             return (None, arguments, *_pack_arguments(compiled, arguments))
         self._wrap_calls()
         arguments = self._table_arguments(cu_stream)
@@ -2654,7 +2816,9 @@ def _pinned_address_ring(
     followed in the same pinned allocation by the stall region the kernel
     writes on a timeout (runtime.stall_report; X0.3)."""
     ring_words = DYNAMIC_ADDRESS_RING * words
-    flat = torch.zeros(ring_words + stall_region_words(workers), dtype=torch.int64).pin_memory()
+    flat = torch.zeros(
+        ring_words + stall_region_words(workers), dtype=torch.int64, device="cpu"
+    ).pin_memory()
     ring = flat[:ring_words].view(DYNAMIC_ADDRESS_RING, words)
     register_stall_region(ring, ring_words, workers, phase_names)
     return ring
@@ -2674,24 +2838,6 @@ def _pack_arguments(compiled: Any, arguments: tuple[Any, ...]) -> tuple[Any, Any
 
 def _tensor_identity(tensor: torch.Tensor) -> tuple[Any, ...]:
     return (tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
-
-
-def _validate_state_capacities(plan: KernelPlan, input_tensors: Mapping[str, torch.Tensor]) -> None:
-    for state in plan.storage.state:
-        valid_length = input_tensors[state.valid_length_value_id]
-        length = int(valid_length.item())
-        if length < 0 or length + state.query_length > state.capacity:
-            raise CompilerError(
-                CompilerDiagnostic(
-                    "state-capacity",
-                    (
-                        f"KV valid length {length} plus {state.query_length} exceeds "
-                        f"capacity {state.capacity}"
-                    ),
-                    (state.valid_length_value_id,),
-                    requirement="bounded KV state",
-                )
-            )
 
 
 def _workspace_view(base: torch.Tensor, assignment: Any) -> torch.Tensor:
@@ -2760,6 +2906,27 @@ def _alias_storage_offset(
     return base.storage_offset() + value_offset - base_offset
 
 
+def _bound_alias_of(
+    value_id: str, graph: ComputeGraph, values: Mapping[str, torch.Tensor]
+) -> torch.Tensor | None:
+    """A bound tensor of a value that aliases ``value_id`` with its whole
+    storage (same shape and strides, no offset): ``getitem`` of a tuple op."""
+    target = graph.values.get(value_id)
+    if target is None:
+        return None
+    for candidate_id, tensor in values.items():
+        candidate = graph.values.get(candidate_id)
+        if (
+            candidate is not None
+            and value_id in candidate.storage_relation.aliases
+            and candidate.shape == target.shape
+            and candidate.strides == target.strides
+            and candidate.storage_offset == target.storage_offset
+        ):
+            return tensor
+    return None
+
+
 def _internal_alias(
     value_id: str,
     graph: ComputeGraph,
@@ -2774,6 +2941,9 @@ def _internal_alias(
         seen.add(candidate)
         if candidate != value_id and candidate in values:
             return candidate, values[candidate]
+        holder = _bound_alias_of(candidate, graph, values) if candidate != value_id else None
+        if holder is not None:
+            return candidate, holder
         value = graph.values.get(candidate)
         if value is None:
             continue
@@ -2908,6 +3078,11 @@ def _g0_value_source_tensor(
     storage_id = value.storage_relation.storage_id
     if storage_id in value_tensors:
         return value_tensors[storage_id].detach()
+    # A tuple op's element (SDPA's ``.0``) that a region stores through its
+    # ``getitem``: the bound value whose own aliases reach it holds it.
+    holder = _bound_alias_of(value_id, graph, value_tensors)
+    if holder is not None:
+        return holder.detach()
     raise CompilerError(
         CompilerDiagnostic(
             "runtime-binding",
@@ -2919,15 +3094,23 @@ def _g0_value_source_tensor(
 
 
 def _cute_view(tensor: torch.Tensor) -> Any:
-    if tensor.data_ptr() % 16:
+    # A view at an element offset (``x[:, 1:]`` of int64 positions, say) is
+    # aligned to its address, not to 16 bytes: bind it with the alignment it
+    # has (whole elements at least). TMA GEMM operands check their 16 bytes
+    # themselves (_TableRebind).
+    address = tensor.data_ptr()
+    alignment = 16
+    while alignment > tensor.element_size() and address % alignment:
+        alignment //= 2
+    if address % alignment:
         raise CompilerError(
             CompilerDiagnostic(
                 "runtime-binding",
-                f"tensor at {tensor.data_ptr():#x} is not 16-byte aligned",
-                requirement="16-byte tensor alignment",
+                f"tensor at {address:#x} is not aligned to its {tensor.element_size()}-byte elements",
+                requirement="element-aligned tensor",
             )
         )
-    result = from_dlpack(tensor.detach(), assumed_align=16)
+    result = from_dlpack(tensor.detach(), assumed_align=alignment)
     leading_dimension = next(
         (index for index, stride in enumerate(tensor.stride()) if stride == 1),
         None,

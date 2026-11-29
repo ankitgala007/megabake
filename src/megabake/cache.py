@@ -86,12 +86,35 @@ def make_plan_key(
         "stall_timeout_ns": stall_timeout_ns(),
         "stall_inject": stall_inject_phase(),
         "producer_warp": producer_warp_enabled(),
+        # The ring with split-K and wide token tiles changes splits and the producer.
+        "ring_split": os.environ.get("MEGABAKE_RING_SPLIT", "1"),
+        # The spread split-K fixup changes every split GEMM's kernel.
+        "split_spread": os.environ.get("MEGABAKE_SPLIT_SPREAD", "1"),
+        # Sibling GEMMs (q, k, v) split jointly to share one wave.
+        "sibling_splits": os.environ.get("MEGABAKE_SIBLING_SPLITS", "auto"),
+        # Decode attention's load parallelism knobs change its body.
+        "attention_loads": (
+            os.environ.get("MEGABAKE_ATTENTION_SCORE_UNROLL"),
+            os.environ.get("MEGABAKE_ATTENTION_VALUE_VECTOR"),
+            os.environ.get("MEGABAKE_ATTENTION_VALUE_UNROLL"),
+            os.environ.get("MEGABAKE_ATTENTION_STAGED"),
+            os.environ.get("MEGABAKE_ATTENTION_STAGES"),
+            os.environ.get("MEGABAKE_ATTENTION_MAX_CHUNKS"),
+            os.environ.get("MEGABAKE_ATTENTION_FORCE_CHUNKS"),
+        ),
         "ring_pages": producer_ring_pages(),
         # The device tree's digest: the planner's choices follow its numbers.
         "device": device,
         "stall_inject_ring": os.environ.get("MEGABAKE_STALL_INJECT_RING"),
+        # Folded norms and counted edges at batch > 1 change the schedule.
+        "norm_fold": os.environ.get("MEGABAKE_NORM_FOLD", "0"),
+        "counted_batch": os.environ.get("MEGABAKE_COUNTED_BATCH", "1"),
         # Counted GEMMs change the schedule's barriers.
         "counted_gemm": os.environ.get("MEGABAKE_COUNTED_GEMM", "1"),
+        # Counted GEMVs drop the barriers before o and down projections.
+        "counted_gemv": os.environ.get("MEGABAKE_COUNTED_GEMV", "1"),
+        # Interval-wide GEMV rows change the q, k and v bodies.
+        "gemv_interval_rows": os.environ.get("MEGABAKE_GEMV_INTERVAL_ROWS", "1"),
         # Forced split-K changes the selected GEMM bodies.
         "split_k_force": os.environ.get("MEGABAKE_SPLIT_K_FORCE"),
         # CTA balancing changes every phase's rotation.

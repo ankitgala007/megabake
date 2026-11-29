@@ -404,10 +404,13 @@ def plan_intervals(
         moved = traffic.bytes_moved
         if phase.body.provider == "g0_range":
             from .bodies.cuda.sm90.gemm import split_k
+            from .runtime import ring_split_enabled
 
             view = einsum_view(program)
             bound = traffic_lower_bound_bytes(view, tree.leaf.capacity_bytes) + view.bytes_written()
-            paged = "swapab" in phase.body.name and split_k(phase.body) == 1
+            paged = "swapab" in phase.body.name and (
+                split_k(phase.body) == 1 or ring_split_enabled()
+            )
             # One stage or page holds a 64-wide K tile of 64 weight rows.
             stage_bytes = 64 * 64 * 2
             ring = mapping.staging.ring_pages if (mapping is not None and staged and paged) else 0
@@ -426,11 +429,11 @@ def plan_intervals(
                     bound_bytes=bound / items,
                 )
             )
-        elif program.family == "attention" and program.state_accesses:
+        elif program.family == "attention" and program.absorbed_scatters and program.bounded_reads:
             from .bodies.cuda.sm90.attention import decode_row_split
 
-            access = program.state_accesses[0]
-            keys = access.capacity if kv_valid_length is None else min(kv_valid_length, access.capacity)
+            capacity = program.bounded_reads[0].capacity
+            keys = capacity if kv_valid_length is None else min(kv_valid_length, capacity)
             split = decode_row_split(phase.body, workers, keys)
             work.append(
                 attention_work(

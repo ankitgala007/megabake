@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from .graph import ComputeGraph, Region, RegionCandidate, verify_compute_graph
-from .ops import attention, elementwise, gemm, linear_attention, norm, prologue, rope
+from .ops import attention, elementwise, gemm, norm, prologue, rope
 from .ops.matching import external_inputs_of, live_outputs_of
 
 
@@ -96,28 +96,24 @@ def _fusion_candidates(graph: ComputeGraph) -> dict[str, tuple[RegionCandidate, 
     )
     chain_candidates = elementwise.candidates(graph, reserved)
     prologue_candidates = prologue.candidates(graph)
-    declared = (
-        candidate
-        for operation in graph.ops.values()
-        for candidate in (
-            attention.stateful_candidate(operation, graph),
-            attention.declared_candidate(operation, graph),
-            linear_attention.candidate(operation, graph),
-        )
-        if candidate is not None
-    )
     candidates: dict[str, list[RegionCandidate]] = {}
+    flex_cands = attention.flex_candidates(graph)
+    sdpa_cands = attention.sdpa_candidates(graph)
+    pattern_cands = attention.pattern_candidates(graph)
     for candidate in (
-        *declared,
         *chain_candidates,
         *prologue_candidates,
         *gemm.epilogue_candidates(graph),
         *norm_candidates,
         *rope_candidates,
         *attention.prologue_candidates(
-            graph, (*rope_candidates, *norm_candidates, *chain_candidates)
+            graph,
+            (*rope_candidates, *norm_candidates, *chain_candidates),
+            (*flex_cands, *sdpa_cands, *pattern_cands),
         ),
-        *attention.pattern_candidates(graph),
+        *flex_cands,
+        *sdpa_cands,
+        *pattern_cands,
     ):
         candidates.setdefault(candidate.source_op_ids[-1], []).append(candidate)
     return {tail: tuple(values) for tail, values in candidates.items()}
