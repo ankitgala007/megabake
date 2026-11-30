@@ -34,10 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import torch  # noqa: E402
 
-_argv, sys.argv = sys.argv, [*sys.argv, "--cta"]
 import tools.phase_profile as pp  # noqa: E402
-
-sys.argv = _argv
 from megabake import make_backend  # noqa: E402
 from megabake.bodies.cuda.sm90 import cutlass_gemm  # noqa: E402
 from benchmarks.full_model import _load, decode_module  # noqa: E402

@@ -34,10 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import torch  # noqa: E402
 
-# phase_profile picks its timer mode from sys.argv at import.
-_argv, sys.argv = sys.argv, [*sys.argv, "--cta"]
 import tools.phase_profile as pp  # noqa: E402
-sys.argv = _argv
 from megabake.benchmark_harness import compile_same_post_grad  # noqa: E402
 from megabake.bodies.cuda import attention_common as attention_module  # noqa: E402
 from benchmarks.full_model import ATTENTIONS, _ArgmaxWrapper, _probe_cudnn_sdp, decode_setup  # noqa: E402

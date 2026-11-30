@@ -34,7 +34,13 @@ import sys
 from pathlib import Path
 from statistics import median
 
-os.environ["MEGABAKE_PHASE_TIMER"] = "cta" if "--cta" in sys.argv else "1"
+# megabake.runtime reads the timer mode once, at import. --cta on this
+# script's command line asks for the CTA timer; a script that imports this
+# module chooses by setting MEGABAKE_PHASE_TIMER before the import.
+if "--cta" in sys.argv:
+    os.environ["MEGABAKE_PHASE_TIMER"] = "cta"
+else:
+    os.environ.setdefault("MEGABAKE_PHASE_TIMER", "1")
 
 import torch
 
@@ -56,6 +62,7 @@ from megabake.benchmark_harness import compile_same_post_grad
 from megabake.bodies.catalog import is_table_gemm, table_gemm, tuner_for_device
 from megabake.bodies.cuda.sm90.gemm import split_k
 from megabake.runtime import (
+    CTA_TIMER,
     CTA_TIMER_STRIDE,
     GRID_TIMER_SLOTS,
     PHASE_TIMER_SLOTS,
@@ -103,6 +110,11 @@ def _stamps(callable_, compiled) -> list[int]:
 
 def _cta_stamps(callable_, compiled) -> list[list[int]]:
     """Per CTA: its start stamp, then (work done, left barrier) per phase."""
+    if not CTA_TIMER:
+        raise RuntimeError(
+            "per-CTA stamps need MEGABAKE_PHASE_TIMER=cta before megabake is imported "
+            "(pass --cta, or set it before importing tools.phase_profile)"
+        )
     state = callable_.megabake_runtime_state
     workers = compiled.plan.launch.grid_size
     base = workers + 2 + GRID_TIMER_SLOTS
