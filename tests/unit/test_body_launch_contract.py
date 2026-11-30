@@ -156,9 +156,9 @@ def test_cuda_target_facts_preserve_existing_architecture_mapping(
 
 def test_cuda_target_rejects_unregistered_device(monkeypatch):
     monkeypatch.setattr(
-        torch.cuda, "get_device_properties", lambda device: SimpleNamespace(major=8, minor=0)
+        torch.cuda, "get_device_properties", lambda device: SimpleNamespace(major=7, minor=5)
     )
-    with pytest.raises(UnsupportedCompiler, match="found sm80"):
+    with pytest.raises(UnsupportedCompiler, match="found sm75"):
         _target_facts(torch.device("cuda:0"))
 
 

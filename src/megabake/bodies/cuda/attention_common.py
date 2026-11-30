@@ -42,6 +42,7 @@ from ..interface import (
     ScratchContract,
     SelectionPolicy,
     SemanticContract,
+    SyncContract,
     TargetFacts,
     TensorLayout,
     TileContract,
@@ -70,7 +71,21 @@ def _numerics_supported(numerics: NumericalPolicy) -> bool:
 
 
 # Each policy dtype as the conversions that round a Float32 to it.
-_ROUNDINGS = {"torch.bfloat16": ".to(cutlass.BFloat16).to(cutlass.Float32)", "torch.float32": ""}
+_ROUNDINGS = {
+    "torch.bfloat16": ".to(cutlass.BFloat16).to(cutlass.Float32)",
+    "torch.float16": ".to(cutlass.Float16).to(cutlass.Float32)",
+    "torch.float32": "",
+}
+# The CuTe type of each 16-bit tensor dtype the bodies read and store.
+_ELEMENTS = {"torch.bfloat16": "cutlass.BFloat16", "torch.float16": "cutlass.Float16"}
+
+
+def _mask_rounding(score_round: str) -> str:
+    """HF eager adds the mask to the rounded scaled score and keeps its dtype."""
+    for dtype, rounding in _ROUNDINGS.items():
+        if rounding and rounding == score_round:
+            return f".to({_ELEMENTS[dtype]})"
+    return ""
 
 
 def decode_window(attention: Attention) -> int:
@@ -146,7 +161,7 @@ def output_is_4d(program: Any, attention: Attention | None = None) -> bool:
     [B, H, S, D] shape whatever its strides (memory._make_boundary_binding);
     an internal value in that shape when it is a dense reshape of the body's
     [B*H, S, D] layout (memory._value_shaped), else in that layout."""
-    from ...plan import CuTeLayout
+    from ...plan import TensorBufferLayout
 
     store = program.store
     if len(store.shape) == 4:
@@ -159,8 +174,8 @@ def output_is_4d(program: Any, attention: Attention | None = None) -> bool:
     if len(store.shape) != 3:
         return False
     head_stride, seq_stride, dim_stride = store.strides
-    flat = CuTeLayout(store.dtype, tuple(store.shape), tuple(store.strides), 16)
-    shaped = CuTeLayout(
+    flat = TensorBufferLayout(store.dtype, tuple(store.shape), tuple(store.strides), 16)
+    shaped = TensorBufferLayout(
         store.dtype, tuple(target), (target[1] * head_stride, head_stride, seq_stride, dim_stride), 16
     )
     return flat.same_dense_memory(shaped)
@@ -291,8 +306,8 @@ class AttentionProviderBase:
             )
         if program.accumulator_dtype != "torch.float32":
             return reject("attention accumulator must be float32")
-        if program.store.dtype != "torch.bfloat16":
-            return reject("attention output must be BF16")
+        if program.store.dtype not in _ELEMENTS:
+            return reject("attention output must be BF16 or FP16")
         allowed_outputs = {
             (program.store.value_id,),
         }
@@ -313,10 +328,10 @@ class AttentionProviderBase:
         if not {"attention:q", "attention:k", "attention:v"} <= set(loads):
             return reject("attention program lacks Q/K/V accesses")
         if any(
-            loads[load_id].dtype != "torch.bfloat16"
+            loads[load_id].dtype != program.store.dtype
             for load_id in ("attention:q", "attention:k", "attention:v")
         ):
-            return reject("provider supports BF16 Q/K/V only")
+            return reject("provider supports Q/K/V of the output's 16-bit dtype only")
 
         grouping = attention.grouping
         batch, query_heads, kv_heads, head_dim = (
@@ -403,6 +418,7 @@ class AttentionProviderBase:
                     if policy.device is not None and policy.device.body("attention_decode")
                     else None,
                     provider=self.provider_name,
+                    tensor_core_prefill=policy.table_launch,
                 ),
             ),
             (),
@@ -432,6 +448,27 @@ def row_scratch_bytes(head_dim: int, kv_length: int, warps: int = _ROW_WARPS) ->
 _VALUE_UNROLL = int(os.environ.get("MEGABAKE_ATTENTION_VALUE_UNROLL", "16"))
 
 
+def attention_sync_contract(program: Any, name: str) -> SyncContract:
+    """Split-context decode attention over a contiguous row-major output
+    publishes one counter per query head (``head_dim`` elements) once that
+    head's row is final; other attention bodies do not publish."""
+    store = program.store
+    shape = tuple(store.shape)
+    is_split_decode = name in {"attention_stateful_decode_rows", "attention_decode_rows"} and any(
+        load.id == "attention:valid_length" for load in program.loads
+    )
+    contiguous_rows = (
+        len(shape) == 3
+        and len(store.strides) == 3
+        and store.strides[0] == shape[1] * shape[2]
+        and store.strides[2] == 1
+        and (shape[1] == 1 or store.strides[1] == shape[2])
+    )
+    if is_split_decode and contiguous_rows and split_decode_head_dim(shape[-1]):
+        return SyncContract(publish_block_elements=shape[-1])
+    return SyncContract()
+
+
 def _attention_config(
     region: Region,
     program: Any,
@@ -441,6 +478,7 @@ def _attention_config(
     rates: DecodeRates | None = None,
     *,
     provider: str = "attention",
+    tensor_core_prefill: bool = True,
 ) -> BodyConfig:
     """``split`` sizes the scratch for the table launch's split-context decode
     body, which ``workers`` CTAs run."""
@@ -456,6 +494,18 @@ def _attention_config(
         if length is not None
     )
     scratch_bytes = row_scratch_bytes(attention.grouping.head_dim, kv_capacity)
+    query_length = _attention_sequence_length(attention.q)
+    # The tensor-core prefill body's staged tiles (24 KiB at head_dim 64):
+    # table launches only, whose GEMMs share one smaller layout. Next to a
+    # standalone launch's 13-stage GEMM they overflowed shared memory, and the
+    # row body runs instead (_tensor_core_prefill_body falls back).
+    if (
+        tensor_core_prefill
+        and not split
+        and isinstance(query_length, int)
+        and _prefill_mma_rejection(program, attention, query_length) is None
+    ):
+        scratch_bytes = max(scratch_bytes, prefill_mma_scratch_bytes(attention.grouping.head_dim))
     if split:
         # The split-context decode body's statistics, query rows and a
         # chunk's scores when ``workers`` CTAs run it (see _DecodeScratch).
@@ -507,6 +557,7 @@ def _attention_config(
         program.store.shape,
     )
     return BodyConfig(
+        sync=attention_sync_contract(program, name),
         provider=provider,
         name=name,
         semantic=SemanticContract(
@@ -825,6 +876,20 @@ def emit_attention_body(
     if publish_heads:
         # A counted consumer would wait forever on counters this body never bumps.
         raise UnsupportedAttentionBody("only split-context decode publishes head counters")
+    if (
+        _prefill_mma_rejection(program, attention, query_length) is None
+        and config.scratch.size_bytes >= prefill_mma_scratch_bytes(head_dim)
+    ):
+        return _tensor_core_prefill_body(
+            program,
+            attention,
+            config,
+            query_length=query_length,
+            kv_length=kv_length,
+            score_round=score_round,
+            probability_round=probability_round,
+            workers=workers,
+        )
     return _row_body(
         program,
         attention,
@@ -833,6 +898,379 @@ def emit_attention_body(
         kv_length=kv_length,
         score_round=score_round,
         probability_round=probability_round,
+    )
+
+
+# Tensor-core prefill attention (``_tensor_core_prefill_body``): query rows
+# per warp (one MMA M tile), keys per staged tile, and the compute warps of a
+# CTA tile at most (their query rows' tile and the K and V tiles must fit the
+# phase scratch).
+PREFILL_MMA_ROWS = 16
+PREFILL_MMA_KEYS = 64
+PREFILL_MMA_MAX_WARPS = 4
+PREFILL_MMA_MAX_HEAD_DIM = 128
+_MMA_ELEMENTS = {"torch.bfloat16": "cutlass.BFloat16", "torch.float16": "cutlass.Float16"}
+
+
+def tensor_core_prefill_enabled() -> bool:
+    """MEGABAKE_PREFILL_MMA=0 keeps prefill attention on the scalar row body."""
+    return os.environ.get("MEGABAKE_PREFILL_MMA", "1") == "1"
+
+
+def _prefill_row_chunks(head_dim: int) -> int:
+    """16-byte chunks per staged row: a power of two of at least 8, so the
+    XOR swizzle of the low three chunk bits stays inside the row."""
+    chunks = head_dim // 8
+    padded = 8
+    while padded < chunks:
+        padded *= 2
+    return padded
+
+
+def prefill_mma_scratch_bytes(head_dim: int) -> int:
+    """Shared scratch of the tensor-core prefill body at its widest tile: the
+    query rows of PREFILL_MMA_MAX_WARPS warps, then a K and a V tile."""
+    row_bytes = _prefill_row_chunks(head_dim) * 16
+    return (PREFILL_MMA_MAX_WARPS * PREFILL_MMA_ROWS + 2 * PREFILL_MMA_KEYS) * row_bytes
+
+
+def _prefill_mma_rejection(program: Any, attention: Attention, query_length: int) -> str | None:
+    """Why the tensor-core prefill body does not take ``program``, or None."""
+    if not tensor_core_prefill_enabled():
+        return "tensor-core prefill is off (MEGABAKE_PREFILL_MMA=0)"
+    if query_length < 2:
+        return "one query row is decode"
+    head_dim = attention.grouping.head_dim
+    if head_dim % 16 or head_dim > PREFILL_MMA_MAX_HEAD_DIM:
+        return f"head_dim {head_dim} is not a multiple of 16 up to {PREFILL_MMA_MAX_HEAD_DIM}"
+    loads = {load.id: load for load in program.loads}
+    dtypes = {loads[name].dtype for name in ("attention:q", "attention:k", "attention:v")}
+    if len(dtypes) != 1 or next(iter(dtypes)) not in _MMA_ELEMENTS:
+        return "Q, K and V must share one 16-bit dtype"
+    if program.store.dtype not in _MMA_ELEMENTS:
+        return "output must be 16-bit"
+    for name in ("attention:q", "attention:k", "attention:v"):
+        load = loads[name]
+        if load.strides is None or len(load.axes) != len(load.strides):
+            return f"{name} has no strides"
+        strides = dict(zip([str(axis) for axis in load.axes], load.strides, strict=True))
+        if strides.get("d") != 1:
+            return f"{name} rows must be contiguous"
+        if any(stride % 8 for axis, stride in zip(load.axes, load.strides, strict=True) if axis != "d"):
+            return f"{name} rows must be 16-byte aligned"
+    mask = attention.mask
+    if mask.kind == "typed_where" and not isinstance(mask.causal_offset, int):
+        return "boolean-tensor masks stay on the row body"
+    if mask.kind not in {"none", "typed_where", "additive_tensor"}:
+        return f"mask {mask.kind} stays on the row body"
+    if mask.window_offsets is not None:
+        return "windowed masks stay on the row body"
+    return None
+
+
+def _tensor_core_prefill_body(
+    program: Any,
+    attention: Attention,
+    config: BodyConfig,
+    *,
+    query_length: int,
+    kv_length: int,
+    score_round: str,
+    probability_round: str,
+    workers: int | None,
+) -> GeneratedAttentionBody:
+    """Prefill attention on tensor cores (FlashAttention-2's two-pass form).
+
+    A CTA tile is ``16 W`` query rows of one (batch, head), 16 per compute
+    warp. Q, then 64-key tiles of K and V, are staged into XOR-swizzled
+    shared memory with ``cp.async`` (``warp_mma.cp_async_16``; rows past the
+    sequence zero-filled). S = Q K^T runs on ``mma.sync.m16n8k16``: Q's A
+    fragments come from ``ldmatrix.x4`` once per tile, K's B fragments from
+    ``ldmatrix.x4`` (two 8-key tiles per load). Each score element takes the
+    captured program's hooks in the row body's order (score rounding,
+    scale, mask, flex score/mask mods) at its own (row, key). A first pass
+    keeps every row's running maximum and exponential sum; the second
+    recomputes S, forms ``p = exp(s - m) / l`` (rounded as the captured
+    probabilities are, then to the 16-bit MMA operand) in the S accumulator
+    registers, which are the A fragments of O += P V, V's B fragments coming
+    from ``ldmatrix.x4.trans``. Normalizing before P V keeps eager's
+    rounding point; with FP32 probabilities (SDPA) the operand rounding is
+    FlashAttention's."""
+    reason = _prefill_mma_rejection(program, attention, query_length)
+    if reason is not None:
+        raise UnsupportedAttentionBody(reason)
+    grouping = attention.grouping
+    batch, query_heads, group_size, head_dim = (
+        grouping.batch, grouping.query_heads, grouping.group_size, grouping.head_dim,
+    )
+    scale = attention.scale
+    loads, output_index = _bindings(program)
+    by_id = {load.id: load for load in program.loads}
+    element = _MMA_ELEMENTS[by_id["attention:q"].dtype]
+    out_element = _MMA_ELEMENTS[program.store.dtype]
+    mask = attention.mask
+    mask_round = _mask_rounding(score_round)
+    out_element = _ELEMENTS.get(program.store.dtype, "cutlass.BFloat16")
+    if mask.kind == "additive_tensor":
+        if "attention:mask" not in loads:
+            raise UnsupportedAttentionBody("additive mask is not bound")
+        mask_load = by_id["attention:mask"]
+        if mask_load.source_shape is None or len(mask_load.source_shape) != 4:
+            raise UnsupportedAttentionBody("additive mask must be four-dimensional")
+        head_index = "0" if mask_load.source_shape[1] == 1 else "h"
+        mask_code = (
+            f"score = (score.to(cutlass.Float32) + (tensor_bindings[{loads['attention:mask']}]"
+            f"[b, {head_index}, s, key]).to(cutlass.Float32)){mask_round}"
+        )
+        causal_stop = ""
+    elif mask.kind == "typed_where":
+        fill = _float_literal(mask.false_value)
+        mask_code = (
+            f"score = (score.to(cutlass.Float32) + {fill}){mask_round} "
+            f"if key > s + {mask.causal_offset} else score"
+        )
+        # Rows row0 .. row0 + BM - 1 see keys up to row0 + BM - 1 + offset.
+        causal_stop = f"row0 + cutlass.Int32({mask.causal_offset}) + "
+    else:
+        mask_code = "pass"
+        causal_stop = ""
+
+    threads = config.participants.participating_threads
+    warps = threads // 32
+    heads_rows = batch * query_heads
+    compute_warps = min(PREFILL_MMA_MAX_WARPS, warps)
+    available = workers or 132
+    # Fewer query rows per tile while the tiles leave half the CTAs idle.
+    while (
+        compute_warps > 1
+        and heads_rows * -(-query_length // (PREFILL_MMA_ROWS * compute_warps)) * 2 <= available
+    ):
+        compute_warps //= 2
+    block_rows = PREFILL_MMA_ROWS * compute_warps
+    row_blocks = -(-query_length // block_rows)
+    tile_count = heads_rows * row_blocks
+    row_chunks = _prefill_row_chunks(head_dim)
+    row_bytes = row_chunks * 16
+    data_chunks = head_dim // 8
+    key_tile = PREFILL_MMA_KEYS
+    key_tiles_max = -(-kv_length // key_tile)
+    k_offset = block_rows * row_bytes
+    v_offset = k_offset + key_tile * row_bytes
+    if v_offset + key_tile * row_bytes > config.scratch.size_bytes:
+        raise UnsupportedAttentionBody("phase scratch cannot hold the staged Q, K and V tiles")
+    ksteps = head_dim // 16
+    d_tiles = head_dim // 8
+    binding_type = ", ".join("cute.Tensor" for _ in range(output_index + 1))
+    out_4d = output_is_4d(program, attention)
+
+    def row_slice(name: str, head: str, position: str) -> str:
+        load = by_id[name]
+        indices = []
+        for axis in load.axes:
+            if isinstance(axis, str):
+                indices.append({"k": position, "s": position, "d": "None"}.get(axis, axis))
+            elif isinstance(axis, int):
+                indices.append(str(axis))
+            elif axis.terms[0].modulus == 0:
+                indices.append("b")
+            else:
+                indices.append(head)
+        return f"tensor_bindings[{loads[name]}][({', '.join(indices)})]"
+
+    def swizzled(row: str, chunk: str) -> str:
+        return f"(({row}) * {row_bytes} + ((({chunk}) ^ (({row}) & 7)) * 16))"
+
+    def stage(name: str, head: str, first: str, rows: int, offset: int, limit: str, indent: str) -> str:
+        return (
+            f"{indent}for copy in cutlass.range(thread, {rows * data_chunks}, {threads}):\n"
+            f"{indent}    copy_row = copy // {data_chunks}\n"
+            f"{indent}    copy_chunk = copy % {data_chunks}\n"
+            f"{indent}    position = {first} + copy_row\n"
+            f"{indent}    valid = position < {limit}\n"
+            f"{indent}    if not valid:\n"
+            f"{indent}        position = cutlass.Int32(0)\n"
+            f"{indent}    cp_async_16(\n"
+            f"{indent}        smem + {offset} + {swizzled('copy_row', 'copy_chunk')},\n"
+            f"{indent}        ({row_slice(name, head, 'position')}.iterator + copy_chunk * 8).toint(),\n"
+            f"{indent}        valid,\n"
+            f"{indent}        {element},\n"
+            f"{indent}    )\n"
+            f"{indent}cute.arch.cp_async_commit_group()\n"
+        )
+
+    mods = mod_statements(attention, program, {"bh": "bh", "b": "b", "h": "h", "s": "s", "k": "key"}, "")
+
+    def scores(indent: str) -> str:
+        """S for this warp's 16 rows and the staged key tile, then each
+        element through the captured hooks."""
+        out = "".join(f"{indent}score_{nt} = accumulator_fragment()\n" for nt in range(key_tile // 8))
+        out += f"{indent}key_frag = a_fragment({element})\n"
+        for pair in range(key_tile // 16):
+            for ks in range(ksteps):
+                out += (
+                    f"{indent}ldmatrix_x4(key_frag, smem + {k_offset} + "
+                    f"{swizzled(f'{pair * 16} + (mma_j // 2) * 8 + mma_r', f'{2 * ks} + mma_j % 2')}, False, {element})\n"
+                    f"{indent}mma_16816(score_{2 * pair}, query_frag_{ks}, "
+                    f"cute.make_tensor(key_frag.iterator, cute.make_layout((4, 1, 1))), {element})\n"
+                    f"{indent}mma_16816(score_{2 * pair + 1}, query_frag_{ks}, "
+                    f"cute.make_tensor(key_frag.iterator + 4, cute.make_layout((4, 1, 1))), {element})\n"
+                )
+        hooks = textwrap.indent(
+            f"score = score{score_round}\n"
+            f"score = (score * cutlass.Float32({scale!r})){mask_round}\n"
+            f"{mask_code}\n"
+            "score = score.to(cutlass.Float32)\n"
+            + mods
+            + f"if key >= cutlass.Int32({kv_length}):\n"
+            "    score = cutlass.Float32(-1.0e30)\n",
+            indent,
+        )
+        for nt in range(key_tile // 8):
+            for e in range(4):
+                out += (
+                    f"{indent}s = row0 + warp * {PREFILL_MMA_ROWS} + mma_g + {8 * (e // 2)}\n"
+                    f"{indent}key = key0 + {nt * 8 + (e % 2)} + mma_t * 2\n"
+                    f"{indent}score = score_{nt}[{e}]\n"
+                    + hooks
+                    + f"{indent}score_{nt}[{e}] = score\n"
+                )
+        return out
+
+    def statistics(indent: str) -> str:
+        out = ""
+        for nt in range(key_tile // 8):
+            for e in range(4):
+                half = "hi" if e >= 2 else "lo"
+                out += (
+                    f"{indent}grown = cute.arch.fmax(maximum_{half}, score_{nt}[{e}], nan=True)\n"
+                    f"{indent}total_{half} = total_{half} * cute.exp(maximum_{half} - grown) + cute.exp(score_{nt}[{e}] - grown)\n"
+                    f"{indent}maximum_{half} = grown\n"
+                )
+        return out
+
+    def value_sums(indent: str) -> str:
+        out = f"{indent}probability_frag = a_fragment({element})\n{indent}value_frag = a_fragment({element})\n"
+        for kstep in range(key_tile // 16):
+            for half_tile, nt in enumerate((2 * kstep, 2 * kstep + 1)):
+                for e in range(4):
+                    half = "hi" if e >= 2 else "lo"
+                    out += (
+                        f"{indent}probability = (cute.exp(score_{nt}[{e}] - maximum_{half}) / denominator_{half}){probability_round}\n"
+                        f"{indent}probability_frag[{4 * half_tile + e}] = probability.to({element})\n"
+                    )
+            for pair in range(head_dim // 16):
+                out += (
+                    f"{indent}ldmatrix_x4(value_frag, smem + {v_offset} + "
+                    f"{swizzled(f'{kstep * 16} + (mma_j % 2) * 8 + mma_r', f'{2 * pair} + mma_j // 2')}, True, {element})\n"
+                    f"{indent}mma_16816(output_{2 * pair}, probability_frag, "
+                    f"cute.make_tensor(value_frag.iterator, cute.make_layout((4, 1, 1))), {element})\n"
+                    f"{indent}mma_16816(output_{2 * pair + 1}, probability_frag, "
+                    f"cute.make_tensor(value_frag.iterator + 4, cute.make_layout((4, 1, 1))), {element})\n"
+                )
+        return out
+
+    def out_elem(dimension: str) -> str:
+        coordinates = "b, h, s" if out_4d else "bh, s"
+        return f"tensor_bindings[{output_index}][{coordinates}, {dimension}]"
+
+    stores = "".join(
+        f"                s = row0 + warp * {PREFILL_MMA_ROWS} + mma_g + {8 * (e // 2)}\n"
+        f"                if s < {query_length}:\n"
+        f"                    {out_elem(f'{nt * 8 + (e % 2)} + mma_t * 2')} = output_{nt}[{e}].to({out_element})\n"
+        for nt in range(d_tiles)
+        for e in range(4)
+    )
+    key_stop = (
+        f"            key_stop = {causal_stop}cutlass.Int32({block_rows})\n"
+        f"            if key_stop > cutlass.Int32({kv_length}):\n"
+        f"                key_stop = cutlass.Int32({kv_length})\n"
+        if causal_stop
+        else f"            key_stop = cutlass.Int32({kv_length})\n"
+    )
+    query_frags = "".join(
+        f"            query_frag_{ks} = a_fragment({element})\n"
+        f"            ldmatrix_x4(query_frag_{ks}, smem + "
+        f"{swizzled(f'(warp % {compute_warps}) * {PREFILL_MMA_ROWS} + (mma_j % 2) * 8 + mma_r', f'{2 * ks} + mma_j // 2')}, False, {element})\n"
+        for ks in range(ksteps)
+    )
+    quad_reduce = "".join(
+        f"                other = cute.arch.shuffle_sync_bfly(maximum_{half}, offset={o})\n"
+        f"                other_total = cute.arch.shuffle_sync_bfly(total_{half}, offset={o})\n"
+        f"                grown = cute.arch.fmax(maximum_{half}, other, nan=True)\n"
+        f"                total_{half} = total_{half} * cute.exp(maximum_{half} - grown) + other_total * cute.exp(other - grown)\n"
+        f"                maximum_{half} = grown\n"
+        for half in ("lo", "hi")
+        for o in (1, 2)
+    )
+    source = f"""import cutlass
+import cutlass.cute as cute
+from megabake.bodies.cuda.warp_mma import a_fragment, accumulator_fragment, cp_async_16, ldmatrix_x4, mma_16816
+
+
+@cute.kernel
+def run(
+    work_iterator: cute.Tensor,
+    tensor_bindings: tuple[{binding_type}],
+    scratch: cute.Tensor,
+    epilogue,
+):
+    # Tensor-core prefill: {block_rows} query rows of one head per CTA tile,
+    # {compute_warps} compute warps of 16 rows, {key_tile}-key K/V tiles.
+    block, _, _ = cute.arch.block_idx()
+    thread, _, _ = cute.arch.thread_idx()
+    workers, _, _ = cute.arch.grid_dim()
+    warp = thread // 32
+    lane = thread % 32
+    mma_g = lane // 4
+    mma_t = lane % 4
+    mma_j = lane // 8
+    mma_r = lane % 8
+    smem = scratch.iterator.toint()
+    for tile in cutlass.range(block, {tile_count}, workers):
+        bh = tile // {row_blocks}
+        row0 = (tile % {row_blocks}) * {block_rows}
+        b = bh // {query_heads}
+        h = bh % {query_heads}
+        kv_head = h // {group_size}
+        cute.arch.sync_threads()
+{stage("attention:q", "h", "row0", block_rows, 0, f"cutlass.Int32({query_length})", "        ")}        cute.arch.cp_async_wait_group(0)
+        cute.arch.sync_threads()
+        if True:
+{key_stop}            key_tiles = (key_stop + cutlass.Int32({key_tile - 1})) // cutlass.Int32({key_tile})
+            # Every warp holds Q fragments (idle warps a compute warp's rows),
+            # so they exist before the run-time branches that use them.
+{query_frags}            maximum_lo = cutlass.Float32(-1.0e30)
+            maximum_hi = cutlass.Float32(-1.0e30)
+            total_lo = cutlass.Float32(0.0)
+            total_hi = cutlass.Float32(0.0)
+            # Pass 1: each row's maximum and exponential sum.
+            for key_tile_index in cutlass.range(key_tiles, unroll=1):
+                key0 = key_tile_index * {key_tile}
+                cute.arch.sync_threads()
+{stage("attention:k", "kv_head", "key0", key_tile, k_offset, f"cutlass.Int32({kv_length})", "                ")}                cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_threads()
+                if warp < {compute_warps}:
+{scores("                    ")}{statistics("                    ")}            if warp < {compute_warps}:
+{quad_reduce}            denominator_lo = total_lo
+            if denominator_lo <= cutlass.Float32(0.0):
+                denominator_lo = cutlass.Float32(1.0)
+            denominator_hi = total_hi
+            if denominator_hi <= cutlass.Float32(0.0):
+                denominator_hi = cutlass.Float32(1.0)
+            # Pass 2: normalized probabilities times the values.
+{"".join(f"            output_{nt} = accumulator_fragment(){chr(10)}" for nt in range(d_tiles))}            for key_tile_index in cutlass.range(key_tiles, unroll=1):
+                key0 = key_tile_index * {key_tile}
+                cute.arch.sync_threads()
+{stage("attention:k", "kv_head", "key0", key_tile, k_offset, f"cutlass.Int32({kv_length})", "                ")}{stage("attention:v", "kv_head", "key0", key_tile, v_offset, f"cutlass.Int32({kv_length})", "                ")}                cute.arch.cp_async_wait_group(0)
+                cute.arch.sync_threads()
+                if warp < {compute_warps}:
+{scores("                    ")}{value_sums("                    ")}            if warp < {compute_warps}:
+{stores}"""
+    return GeneratedAttentionBody(
+        source=source,
+        threads_per_cta=threads,
+        tile_count=tile_count,
+        work_iterator_encoding="one (batch-head, query-row block) per CTA tile",
     )
 
 
@@ -872,7 +1310,8 @@ def _row_body(
     loads, output_index = _bindings(program)
     mask = attention.mask
     # HF eager adds the mask to the BF16 scaled score and keeps BF16.
-    mask_round = ".to(cutlass.BFloat16)" if score_round else ""
+    mask_round = _mask_rounding(score_round)
+    out_element = _ELEMENTS.get(program.store.dtype, "cutlass.BFloat16")
     vlen_bound = "attention:valid_length" in loads and query_length == 1
     key_stop_clamp = ""
     if mask.kind == "additive_tensor":
@@ -1026,7 +1465,7 @@ def _row_body(
             "                        probability = scratch[score_base + key - tile_start]\n"
             f"{accumulate}"
             "                    cute.arch.sync_warp()\n"
-            + "".join(guarded_store(j, f"value_{j}.to(cutlass.BFloat16)", "                ") for j in range(dims_per_lane))
+            + "".join(guarded_store(j, f"value_{j}.to({out_element})", "                ") for j in range(dims_per_lane))
         )
         passes = statistics + tiles
     else:
@@ -1066,7 +1505,7 @@ def _row_body(
             "                if total <= cutlass.Float32(0.0):\n"
             "                    denominator = cutlass.Float32(1.0)\n"
             + "".join(
-                guarded_store(j, f"(value_{j} / denominator).to(cutlass.BFloat16)", "                ")
+                guarded_store(j, f"(value_{j} / denominator).to({out_element})", "                ")
                 for j in range(dims_per_lane)
             )
         )
@@ -1845,7 +2284,8 @@ def _split_decode_attention_body(
     )
     source = f"""import cutlass
 import cutlass.cute as cute
-from megabake.runtime import cp_async_shared, ldmatrix_x4, mma_bf16_16816, pack_bf16x2, poll_at_least, stall_base_from_counters, trap_if
+from megabake.bodies.cuda.warp_mma import a_fragment, accumulator_fragment, b_fragment, cp_async_16, ldmatrix_x4, mma_16816
+from megabake.runtime import poll_at_least, stall_base_from_counters, trap_if
 
 # Shared memory the enclosing kernel lends for staged rows (none standalone).
 {ATTENTION_STAGING_SYMBOL} = 0
@@ -1996,6 +2436,10 @@ def _decode_variant(
     the same bytes, so every read sees the new row, wherever ``write_pos``
     falls among the visible keys (or past them).
     """
+    kv_element = _ELEMENTS.get(
+        next(load for load in program.loads if load.id == "attention:k").dtype, "cutlass.BFloat16"
+    )
+    out_element = _ELEMENTS.get(program.store.dtype, "cutlass.BFloat16")
     warps = threads // 32
     # Each item serves ``groups`` query heads of one KV head: a tile of its group.
     groups = heads_per_item
@@ -2160,7 +2604,7 @@ def _decode_variant(
             else ""
         )
         written_key = (
-            f"scratch[{layout.key_row} + d].to(cutlass.BFloat16)"
+            f"scratch[{layout.key_row} + d].to({kv_element})"
             if key_target is not None
             else kv_elem(new_k_index, "b", "0", "kv_head", "d")
         )
@@ -2233,8 +2677,8 @@ def _decode_variant(
 
     # The captured policy's rounding (HF eager: BF16 scores and probabilities;
     # PyTorch SDPA: neither).
-    score_round = ".to(cutlass.BFloat16).to(cutlass.Float32)" if round_scores else ""
-    probability_round = ".to(cutlass.BFloat16).to(cutlass.Float32)" if round_probabilities else ""
+    score_round = f".to({kv_element}).to(cutlass.Float32)" if round_scores else ""
+    probability_round = f".to({kv_element}).to(cutlass.Float32)" if round_probabilities else ""
 
     def scores_for(row: str, key: str, indent: str) -> str:
         return "\n".join(
@@ -2286,6 +2730,8 @@ def _decode_variant(
     value_parts = warps // value_tiles_m if value_tiles_m else 0
     staged = (
         staged_allowed
+        and key_load.dtype in {"torch.bfloat16", "torch.float16"}
+        and value_load.dtype == key_load.dtype
         and visible_limit >= DECODE_STAGED_MIN_KEYS
         and scores_in_shared
         and warps * 16 == staged_keys
@@ -2304,6 +2750,10 @@ def _decode_variant(
         and all(stride % 8 == 0 for axis, stride in value_strides.items() if axis != "d")
     )
     staged_when = f"cutlass.const_expr({ATTENTION_STAGING_SYMBOL} // {staged_bytes} >= {DECODE_STAGED_MIN})"
+    # The staged rows' element type: the MMAs take the K/V dtype itself.
+    staged_element = {"torch.bfloat16": "cutlass.BFloat16", "torch.float16": "cutlass.Float16"}.get(
+        key_load.dtype, "cutlass.BFloat16"
+    )
 
     def lane_clamp(indent: str) -> str:
         if key_lanes == key_vectors:
@@ -2378,9 +2828,9 @@ def _decode_variant(
                 f"{indent}if issue_key >= {item_stop}:\n"
                 f"{indent}    issue_key = cutlass.Int32(0)\n"
                 f"{indent}    issue_bytes = cutlass.Int32(0)\n"
-                f"{indent}cp_async_shared(staging + ({stage}) * {staged_bytes} + copy_offset_{i}, "
+                f"{indent}cp_async_16(staging + ({stage}) * {staged_bytes} + copy_offset_{i}, "
                 f"({kv_row_slice(index, item_batch, 'issue_key', item_head)}.iterator + copy_chunk_{i} * 8).toint(), "
-                f"16, issue_bytes)\n"
+                f"issue_bytes != cutlass.Int32(0), {staged_element})\n"
             )
         return out + f"{indent}cute.arch.cp_async_commit_group()\n"
 
@@ -2439,16 +2889,18 @@ def _decode_variant(
         each score is the FP32 dot product rounded to BF16 as before."""
         body = indent + "    "
         ksteps = head_dim // 16
+        # B fragments of Q^T: lane (g, t) holds dimensions 2t, 2t + 1,
+        # 2t + 8, 2t + 9 of each 16-dimension step of head g (zero past the
+        # group's heads).
         query = "".join(
-            f"{indent}query_frag_{ks}_{h} = cutlass.Int32(0)\n"
+            f"{indent}query_frag_{ks} = b_fragment({staged_element})\n"
+            f"{indent}query_frag_{ks}.fill(0.0)\n"
             for ks in range(ksteps)
-            for h in range(2)
         ) + f"{indent}if mma_g < {groups}:\n" + "".join(
-            f"{indent}    query_frag_{ks}_{h} = pack_bf16x2("
-            f"scratch[{layout.query_rows} + mma_g * {head_dim} + {16 * ks + 8 * h} + mma_t * 2], "
-            f"scratch[{layout.query_rows} + mma_g * {head_dim} + {16 * ks + 8 * h + 1} + mma_t * 2])\n"
+            f"{indent}    query_frag_{ks}[{e}] = "
+            f"scratch[{layout.query_rows} + mma_g * {head_dim} + {16 * ks + offset} + mma_t * 2].to({staged_element})\n"
             for ks in range(ksteps)
-            for h in range(2)
+            for e, offset in enumerate((0, 1, 8, 9))
         )
         consume = (
             f"{body}tile_stage = read_stage + warp // 4\n"
@@ -2456,10 +2908,11 @@ def _decode_variant(
             f"{body}    tile_stage = tile_stage - cutlass.Int32(staged_stages)\n"
             f"{body}score_row = (warp % 4) * 16 + mma_r + (mma_j % 2) * 8\n"
             f"{body}score_tile = staging + tile_stage * {staged_bytes} + score_row * {row_bytes}\n"
-            f"{body}score_acc = (cutlass.Float32(0.0), cutlass.Float32(0.0), cutlass.Float32(0.0), cutlass.Float32(0.0))\n"
+            f"{body}score_acc = accumulator_fragment()\n"
+            f"{body}key_frag = a_fragment({staged_element})\n"
             + "".join(
-                f"{body}key_frag = ldmatrix_x4(score_tile + ((({2 * ks} + mma_j // 2) ^ (score_row & 7)) * 16))\n"
-                f"{body}score_acc = mma_bf16_16816(key_frag, (query_frag_{ks}_0, query_frag_{ks}_1), score_acc)\n"
+                f"{body}ldmatrix_x4(key_frag, score_tile + ((({2 * ks} + mma_j // 2) ^ (score_row & 7)) * 16), False, {staged_element})\n"
+                f"{body}mma_16816(score_acc, key_frag, query_frag_{ks}, {staged_element})\n"
                 for ks in range(ksteps)
             )
             + f"{body}score_key0 = start + staged_iteration * {staged_keys} + warp * 16 + mma_g\n"
@@ -2476,11 +2929,9 @@ def _decode_variant(
             )
         )
         return (
-            staged_setup(indent)
-            + query
+            query
             + f"{indent}score_max_0 = cutlass.Float32(-1.0e30)\n"
             f"{indent}score_max_1 = cutlass.Float32(-1.0e30)\n"
-            f"{indent}staged_iterations = (cached_stop - start + {staged_keys - 1}) // {staged_keys}\n"
             + staged_pipeline(indent, k_index, consume)
             # Each lane's maxima are its two heads': mma_t * 2 and + 1.
             + "".join(
@@ -2508,7 +2959,7 @@ def _decode_variant(
                 f"{indent}    if score_row >= cached_stop:\n"
                 f"{indent}        score_row = cached_stop - cutlass.Int32(1)\n"
                 f"{indent}    key_view = {kv_row_slice(k_index, 'b', 'score_row', 'kv_head')}\n"
-                f"{indent}    key_part_{u} = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, (key_view.iterator + score_vector * 8).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
+                f"{indent}    key_part_{u} = cute.make_tensor(cute.make_ptr({kv_element}, (key_view.iterator + score_vector * 8).toint(), cute.AddressSpace.gmem, assumed_align=16), cute.make_layout(8)).load()\n"
                 for u in range(score_unroll)
             )
             + head_lines
@@ -2544,8 +2995,8 @@ def _decode_variant(
                 f"{body}if value_stage >= cutlass.Int32(staged_stages):\n"
                 f"{body}    value_stage = value_stage - cutlass.Int32(staged_stages)\n"
                 f"{body}value_row = value_local % {staged_tile} + mma_r + (mma_j // 2) * 8\n"
-                f"{body}value_frag = ldmatrix_x4(staging + value_stage * {staged_bytes} + value_row * {row_bytes} + "
-                f"(((((warp % {value_tiles_m}) * 2) + mma_j % 2) ^ (value_row & 7)) * 16), True)\n"
+                f"{body}ldmatrix_x4(value_frag, staging + value_stage * {staged_bytes} + value_row * {row_bytes} + "
+                f"(((((warp % {value_tiles_m}) * 2) + mma_j % 2) ^ (value_row & 7)) * 16), True, {staged_element})\n"
                 f"{body}value_key = staged_iteration * {staged_keys} + value_local + mma_t * 2\n"
                 + "".join(
                     f"{body}probability_{h} = cutlass.Float32(0.0)\n"
@@ -2553,8 +3004,11 @@ def _decode_variant(
                     f"{body}    probability_{h} = scratch[{layout.scores} + mma_g * {capacity} + value_key + {h}]\n"
                     for h in (0, 1, 8, 9)
                 )
-                + f"{body}value_acc = mma_bf16_16816(value_frag, (pack_bf16x2(probability_0, probability_1), "
-                "pack_bf16x2(probability_8, probability_9)), value_acc)\n"
+                + "".join(
+                    f"{body}probability_frag[{e}] = probability_{h}.to({staged_element})\n"
+                    for e, h in enumerate((0, 1, 8, 9))
+                )
+                + f"{body}mma_16816(value_acc, value_frag, probability_frag, {staged_element})\n"
                 for ks in range(part_keys // 16)
             )
         )
@@ -2579,7 +3033,9 @@ def _decode_variant(
             + "                next_ready = cutlass.Int32(1)\n"
         )
         return (
-            "            value_acc = (cutlass.Float32(0.0), cutlass.Float32(0.0), cutlass.Float32(0.0), cutlass.Float32(0.0))\n"
+            "            value_acc = accumulator_fragment()\n"
+            f"            value_frag = a_fragment({staged_element})\n"
+            f"            probability_frag = b_fragment({staged_element})\n"
             + staged_pipeline("            ", v_index, consume, prologue=False)
             # Lane (g, t) holds dimensions g and g + 8 of the warp's tile for
             # heads 2t and 2t + 1.
@@ -2601,7 +3057,7 @@ def _decode_variant(
                 for part in range(1, value_parts)
             )
             + "                if in_use == cutlass.Int32(1):\n"
-            f"                    {out_elem('b', 'head_base + value_head', 'value_dim')} = value.to(cutlass.BFloat16)\n"
+            f"                    {out_elem('b', 'head_base + value_head', 'value_dim')} = value.to({out_element})\n"
             "                else:\n"
             "                    cute.arch.store(\n"
             f'                        floats.iterator + partials + chunk * {sums} + index, value, cop="cg"\n'
@@ -2621,7 +3077,7 @@ def _decode_variant(
                 f"                if key_{u} >= cached_stop:\n"
                 f"                    key_{u} = cached_stop - cutlass.Int32(1)\n"
                 f"                    weight_{u} = cutlass.Float32(0.0)\n"
-                f"                vrow_{u} = cute.make_tensor(cute.make_ptr(cutlass.BFloat16, "
+                f"                vrow_{u} = cute.make_tensor(cute.make_ptr({kv_element}, "
                 f"({kv_row_slice(v_index, 'b', f'key_{u}', 'kv_head')}.iterator + lane * {dims_per_lane}).toint(), "
                 f"cute.AddressSpace.gmem, assumed_align={2 * dims_per_lane}), cute.make_layout({dims_per_lane})).load()"
                 for u in range(unroll)
@@ -2679,7 +3135,7 @@ def _decode_variant(
             f"                for other in cutlass.range_constexpr(1, {warps}):\n"
             f"                    value = value + scratch[{layout.values} + other * {head_dim} + d]\n"
             "                if in_use == cutlass.Int32(1):\n"
-            f"                    {out_elem('b', f'head_{g}', 'd')} = value.to(cutlass.BFloat16)\n"
+            f"                    {out_elem('b', f'head_{g}', 'd')} = value.to({out_element})\n"
             "                else:\n"
             "                    cute.arch.store(\n"
             f'                        floats.iterator + partials + (chunk * {groups} + {g}) * {head_dim} + d, value, cop="cg"\n'
@@ -2723,45 +3179,6 @@ def _decode_variant(
             "(cute.arch.globaltimer_lo() - stamp_t0).to(cutlass.Float32), cop=\"cg\")\n"
         )
 
-    from ...runtime import STALL_ATTENTION_EXCHANGE, stall_timeout_ns
-
-    stall_timeout = stall_timeout_ns()
-
-    def wait(counter: int) -> str:
-        if stall_timeout > 0:
-            # X0.3: warp 0 polls on every lane and reports a timeout.
-            return (
-                "                cute.arch.sync_threads()\n"
-                "                if cute.arch.make_warp_uniform(cute.arch.warp_idx()) == 0:\n"
-                "                    poll_at_least(\n"
-                f"                        counters.iterator + counter_base + row * 2 + {counter},\n"
-                "                        in_use,\n"
-                "                        stall_base_from_counters(counters),\n"
-                "                        cutlass.Int32(-1),\n"
-                f"                        {STALL_ATTENTION_EXCHANGE},\n"
-                "                        cutlass.Int32(-1),\n"
-                f"                        (counter_base + row * 2 + {counter}).to(cutlass.Int64),\n"
-                f"                        {stall_timeout},\n"
-                "                    )\n"
-                "                cute.arch.sync_threads()\n"
-                "                cute.arch.fence_acq_rel_gpu()\n"
-            )
-        return (
-            "                cute.arch.sync_threads()\n"
-            "                if thread == 0:\n"
-            "                    seen = cutlass.Int32(0)\n"
-            "                    while seen < in_use:\n"
-            "                        seen = cute.arch.atomic_cas(\n"
-            f"                            counters.iterator + counter_base + row * 2 + {counter},\n"
-            "                            cmp=in_use,\n"
-            "                            val=in_use,\n"
-            '                            sem="acquire",\n'
-            '                            scope="gpu",\n'
-            "                        )\n"
-            "                cute.arch.sync_threads()\n"
-            "                cute.arch.fence_acq_rel_gpu()\n"
-        )
-
     cached_scores = (
         vector_scores("            ")
         if vector_keys
@@ -2772,9 +3189,15 @@ def _decode_variant(
         )
     )
     if staged:
+        # Staged rows only for chunks of at least DECODE_STAGED_MIN_KEYS keys
+        # (decided at run time, the same for every item of a call): a
+        # 65-key chunk would zero-fill most of its 128-key iterations.
         cached_scores = (
             f"            if {staged_when}:\n"
-            + staged_scores("                ")
+            "                if staged_chunks:\n"
+            + staged_scores("                    ")
+            + "                else:\n"
+            + textwrap.indent(cached_scores, "        ")
             + "            else:\n"
             + textwrap.indent(cached_scores, "    ")
         )
@@ -2783,8 +3206,9 @@ def _decode_variant(
     # of the maxima, so the stages are free.
     value_prefetch = (
         f"            if {staged_when}:\n"
-        "                for prologue_tile in cutlass.range_constexpr(staged_stages - 2):\n"
-        + staged_issue("                    ", "prologue_tile", "prologue_tile", v_index)
+        "                if staged_chunks:\n"
+        "                    for prologue_tile in cutlass.range_constexpr(staged_stages - 2):\n"
+        + staged_issue("                        ", "prologue_tile", "prologue_tile", v_index)
         if staged
         else ""
     )
@@ -2812,6 +3236,20 @@ def _decode_variant(
             for o in range(chunks)
         )
     )
+    # Chunk o's partial is normalized by its own statistics; its weight in
+    # the row is l_o exp(m_o - m) / l (zero for chunks past ``in_use``), kept
+    # per head in the value scratch, which is free once the value sums are.
+    chunk_weights = (
+        f"{pad}if row_total <= cutlass.Float32(0.0):\n"
+        f"{pad}    row_total = cutlass.Float32(1.0)\n"
+        + "".join(
+            f"{pad}weight_{o} = cutlass.Float32(0.0)\n"
+            f"{pad}if in_use > cutlass.Int32({o}):\n"
+            f"{pad}    weight_{o} = stat_sum_{o} * cute.exp(stat_max_{o} - row_maximum) / row_total\n"
+            f"{pad}scratch[{layout.values} + {o * groups} + thread] = weight_{o}\n"
+            for o in range(chunks)
+        )
+    )
     vpad = "                        "
     value_merge = (
         "".join(
@@ -2820,7 +3258,8 @@ def _decode_variant(
         )
         + f"{vpad}value = cutlass.Float32(0.0)\n"
         + "".join(
-            f"{vpad}if in_use > cutlass.Int32({o}):\n{vpad}    value = value + part_{o}\n"
+            f"{vpad}if in_use > cutlass.Int32({o}):\n"
+            f"{vpad}    value = value + part_{o} * scratch[{layout.values} + {o * groups} + merge_head]\n"
             for o in range(chunks)
         )
     )
@@ -2852,12 +3291,23 @@ def _decode_variant(
     if staged:
         value_passes = (
             f"            if {staged_when}:\n"
-            + textwrap.indent(staged_values(range(groups)), "    ")
+            "                if staged_chunks:\n"
+            + textwrap.indent(staged_values(range(groups)), "        ")
+            + "                else:\n"
+            + textwrap.indent(value_passes, "        ")
             + "            else:\n"
             + textwrap.indent(value_passes, "    ")
         )
     # Staged rows: whether the previous item issued this item's key prologue.
-    next_ready_init = "    next_ready = cutlass.Int32(0)\n" if staged else ""
+    # Copy slots and mma lane coordinates depend only on the thread: set
+    # once, before the run-time staged branches that use them.
+    next_ready_init = (
+        "    next_ready = cutlass.Int32(0)\n"
+        f"    staged_chunks = chunk_keys >= cutlass.Int32({DECODE_STAGED_MIN_KEYS})\n"
+        + staged_setup("    ")
+        if staged
+        else ""
+    )
     block = f'''{choose_in_use}    chunk_keys = (visible + in_use - cutlass.Int32(1)) // in_use
 {write_pass}{next_ready_init}    # Only the chunks in use are items, row-major so a row's items are
     # consecutive (see the deadlock note above).
@@ -2881,7 +3331,7 @@ def _decode_variant(
             cached_stop = stop
             if cached_stop > current_length:
                 cached_stop = current_length
-            scores = float_base + (row * {chunks} + chunk) * {groups * capacity}
+{f"            staged_iterations = (cached_stop - start + {staged_keys - 1}) // {staged_keys}{chr(10)}" if staged else ""}            scores = float_base + (row * {chunks} + chunk) * {groups * capacity}
             stats = float_base + {stats_base} + row * {chunks * groups * 2}
             partials = float_base + {partial_base} + row * {chunks * groups * head_dim}
 {staging}            cute.arch.sync_threads()
@@ -2906,19 +3356,8 @@ def _decode_variant(
                 if in_use > cutlass.Int32(1):
                     cute.arch.store(floats.iterator + stats + (chunk * {groups} + thread) * 2, scratch[{layout.row_stats} + thread * 2], cop="cg")
                     cute.arch.store(floats.iterator + stats + (chunk * {groups} + thread) * 2 + 1, chunk_total, cop="cg")
-            if in_use > cutlass.Int32(1):
-                cute.arch.fence_acq_rel_gpu()
-                cute.arch.sync_threads()
-                if thread == 0:
-                    cute.arch.atomic_add(
-                        counters.iterator + counter_base + row * 2,
-                        cutlass.Int32(1),
-                        sem="release",
-                        scope="gpu",
-                    )
-{wait(0)}                if thread < {groups}:
-{stats_merge}                    scratch[{layout.row_stats} + thread * 2] = row_maximum
-                    scratch[{layout.row_stats} + thread * 2 + 1] = row_total
+            # One pass (online FlashDecoding): each chunk normalizes by its
+            # own maximum and sum; the last chunk to arrive rescales.
             cute.arch.sync_threads()
 {stamp(5)}            # Normalized BF16 probabilities replace the scores.
             for key in cutlass.range(start + thread, stop, {threads}):
@@ -2934,7 +3373,7 @@ def _decode_variant(
                 cute.arch.sync_threads()
                 if thread == 0:
                     arrived = cute.arch.atomic_add(
-                        counters.iterator + counter_base + row * 2 + 1,
+                        counters.iterator + counter_base + row,
                         cutlass.Int32(1),
                         sem="acq_rel",
                         scope="gpu",
@@ -2943,21 +3382,24 @@ def _decode_variant(
                     if arrived == in_use - cutlass.Int32(1):
                         scratch[0] = cutlass.Float32(1.0)
                 cute.arch.sync_threads()
+                # Only the last chunk merges; the others leave without waiting.
                 if scratch[0] != cutlass.Float32(0.0):
                     cute.arch.fence_acq_rel_gpu()
+                    if thread < {groups}:
+{textwrap.indent(stats_merge + chunk_weights, "    ")}                    cute.arch.sync_threads()
                     for index in cutlass.range(thread, {groups * head_dim}, {threads}):
-{value_merge}                        {out_elem('b', f'head_base + index // {head_dim}', f'index % {head_dim}')} = value.to(cutlass.BFloat16)
+                        merge_head = index // {head_dim}
+{value_merge}                        {out_elem('b', f'head_base + index // {head_dim}', f'index % {head_dim}')} = value.to({out_element})
                     if thread == 0:
-                        # Every chunk has passed the wait: reset for the next phase.
-                        for counter in cutlass.range_constexpr(2):
-                            cute.arch.atomic_exch(
-                                counters.iterator + counter_base + row * 2 + counter,
-                                cutlass.Int32(0),
-                                sem="relaxed",
-                                scope="gpu",
-                            )
+                        # Every chunk has arrived: reset for the next phase.
+                        cute.arch.atomic_exch(
+                            counters.iterator + counter_base + row,
+                            cutlass.Int32(0),
+                            sem="relaxed",
+                            scope="gpu",
+                        )
                 cute.arch.sync_threads()
 {stamp(8)}{publish}            cute.arch.sync_threads()
 
 {stamp(9)}'''
-    return _DecodeVariant(block, rows * chunks, floats, rows * 2, staged)
+    return _DecodeVariant(block, rows * chunks, floats, rows, staged)

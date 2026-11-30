@@ -467,7 +467,7 @@ def test_sm100_warp_reduction_is_opt_in(monkeypatch):
 @pytest.mark.parametrize(
     "rows, columns, reduction, dtype",
     [
-        (33, 256, 128, torch.bfloat16),
+        (129, 256, 128, torch.bfloat16),
         (4, 129, 128, torch.bfloat16),
         (4, 256, 70, torch.bfloat16),
         (4, 256, 128, torch.float16),
@@ -535,9 +535,17 @@ def test_sm100_selects_stateful_attention_without_hopper_wgmma():
     assert "active_blocks_per_sm" not in attention.body.evidence.resources
 
 
+def test_sm103_attention_runs_the_warp_mma_provider():
+    # sm103 has no sm100_attention, but the shared warp-MMA bodies run there.
+    graph = _decode_graph()
+    selection = select_bodies(graph, _target(architecture="sm103", supports_wgmma=False), SelectionPolicy(mode="decode"))
+    attention = [s for s in selection.selections if s.program.family == "attention"]
+    assert attention and all(s.body.provider == "sm80_attention" for s in attention)
+
+
 @pytest.mark.parametrize(
     ("architecture", "supports_wgmma", "threads_per_warp"),
-    [("sm103", False, 32), ("sm90a", False, 32), ("sm100", False, 64)],
+    [("sm90a", False, 32), ("sm100", False, 64)],
 )
 def test_attention_rejects_unvalidated_targets(architecture, supports_wgmma, threads_per_warp):
     graph = _decode_graph()

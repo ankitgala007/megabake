@@ -457,7 +457,61 @@ def _is_inplace_index_put(node: torch.fx.Node) -> bool:
     return not _scatter_accumulates(node)
 
 
+def _decompose_var_mean(graph: torch.fx.GraphModule) -> None:
+    """``var_mean(x, dims, correction=c, keepdim=True)`` (LayerNorm's
+    statistics) as ``mean(x)`` and ``mean((x - mean)**2) * n / (n - c)``,
+    ops the lowering has rules for; the tuple's ``getitem`` users read
+    them directly. Two passes over ``x`` (the mean, then the deviations), as
+    the exact two-pass variance computes it."""
+    import operator
+
+    target = torch.ops.aten.var_mean.correction
+    rewritten = False
+    for node in list(graph.graph.nodes):
+        if node.op != "call_function" or node.target is not target:
+            continue
+        source = node.args[0]
+        dims = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
+        correction = node.kwargs.get("correction")
+        correction = 1 if correction is None else correction
+        if not node.kwargs.get("keepdim", False) or not dims or not isinstance(source, torch.fx.Node):
+            continue
+        source_meta = source.meta.get("val")
+        results = node.meta.get("val")
+        if source_meta is None or not isinstance(results, (tuple, list)) or len(results) != 2:
+            continue
+        if not all(user.target is operator.getitem for user in node.users):
+            continue
+        dims = [int(dim) % source_meta.dim() for dim in dims]
+        count = 1
+        for dim in dims:
+            count *= int(source_meta.shape[dim])
+        variance_meta, mean_meta = results
+        with graph.graph.inserting_before(node):
+            mean = graph.graph.call_function(torch.ops.aten.mean.dim, (source, dims, True))
+            mean.meta["val"] = mean_meta
+            deviation = graph.graph.call_function(torch.ops.aten.sub.Tensor, (source, mean))
+            deviation.meta["val"] = source_meta
+            square = graph.graph.call_function(torch.ops.aten.mul.Tensor, (deviation, deviation))
+            square.meta["val"] = source_meta
+            variance = graph.graph.call_function(torch.ops.aten.mean.dim, (square, dims, True))
+            variance.meta["val"] = variance_meta
+            if correction:
+                variance = graph.graph.call_function(
+                    torch.ops.aten.mul.Tensor, (variance, count / (count - correction))
+                )
+                variance.meta["val"] = variance_meta
+        for user in list(node.users):
+            user.replace_all_uses_with(variance if user.args[1] == 0 else mean)
+            graph.graph.erase_node(user)
+        graph.graph.erase_node(node)
+        rewritten = True
+    if rewritten:
+        graph.recompile()
+
+
 def import_fx(graph: torch.fx.GraphModule, context: Any) -> ComputeGraph:
+    _decompose_var_mean(graph)
     graph.graph.lint()
     values: dict[str, Value] = {}
     ops: dict[str, Op] = {}

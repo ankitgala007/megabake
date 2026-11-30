@@ -5,6 +5,7 @@ import contextlib
 import collections
 import copy
 import functools
+import os
 import sys
 import threading
 import time
@@ -1576,19 +1577,73 @@ def _target_facts(device: torch.device) -> TargetFacts:
         raise UnsupportedCompiler("MegaBake generated kernels require CUDA")
     properties = torch.cuda.get_device_properties(device)
     architecture = f"sm{properties.major}{properties.minor}"
-    if architecture not in {"sm90", "sm100", "sm103", "sm120", "sm121"}:
-        raise UnsupportedCompiler(
-            f"generated CuTe kernels require SM90 or Blackwell SM100/103/120/121; found {architecture}"
-        )
-    return TargetFacts(
-        architecture="sm90a" if architecture == "sm90" else architecture,
+    override = target_architecture_override()
+    if override is not None:
+        architecture = override
+    if architecture not in SUPPORTED_ARCHITECTURES:
+        return target_facts_for(architecture)  # raises UnsupportedCompiler
+    return target_facts_for(
+        architecture,
         threads_per_warp=properties.warp_size,
         max_threads_per_cta=properties.max_threads_per_block,
         max_shared_memory_per_cta=properties.shared_memory_per_block_optin,
-        max_registers_per_thread=255,
         multiprocessor_count=properties.multi_processor_count,
-        supports_tma=True,
-        supports_wgmma=architecture == "sm90",
+    )
+
+
+def target_architecture_override() -> str | None:
+    """MEGABAKE_TARGET_ARCH=sm80 (or sm86, sm89, ...): plan and generate for
+    that architecture's mechanisms on a newer device, whose CUDA cores run its
+    instructions too (a test hook: Ampere plans on an H200). The device's SM
+    count and shared memory still apply."""
+    value = os.environ.get("MEGABAKE_TARGET_ARCH")
+    return value or None
+
+
+# Compute capabilities with generated CuTe kernels, and the target
+# architecture each compiles for (sm90 takes Hopper's arch-specific features).
+SUPPORTED_ARCHITECTURES = {
+    "sm80": "sm80",
+    "sm86": "sm86",
+    "sm89": "sm89",
+    "sm90": "sm90a",
+    "sm90a": "sm90a",
+    "sm100": "sm100",
+    "sm103": "sm103",
+    "sm120": "sm120",
+    "sm121": "sm121",
+}
+
+
+def target_facts_for(
+    architecture: str,
+    *,
+    threads_per_warp: int = 32,
+    max_threads_per_cta: int = 1024,
+    max_shared_memory_per_cta: int = 232448,
+    multiprocessor_count: int = 132,
+) -> TargetFacts:
+    """The ``TargetFacts`` of a compute capability (``sm<major><minor>``):
+    its CuTe target architecture and the mechanisms its bodies may use."""
+    if architecture not in SUPPORTED_ARCHITECTURES:
+        raise UnsupportedCompiler(
+            "generated CuTe kernels require Ampere SM80/86, Ada SM89, Hopper SM90 or "
+            f"Blackwell SM100/103/120/121; found {architecture}"
+        )
+    target = SUPPORTED_ARCHITECTURES[architecture]
+    number = int(target.removeprefix("sm").removesuffix("a"))
+    return TargetFacts(
+        architecture=target,
+        threads_per_warp=threads_per_warp,
+        max_threads_per_cta=max_threads_per_cta,
+        max_shared_memory_per_cta=max_shared_memory_per_cta,
+        max_registers_per_thread=255,
+        multiprocessor_count=multiprocessor_count,
+        supports_tma=number >= 90,
+        supports_wgmma=target == "sm90a",
+        supports_cp_async=number >= 80,
+        supports_warp_mma=number >= 80,
+        supports_tcgen05=target in {"sm100", "sm103"},
     )
 
 

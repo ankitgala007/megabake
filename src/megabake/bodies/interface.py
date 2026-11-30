@@ -31,6 +31,12 @@ class TargetFacts:
     multiprocessor_count: int
     supports_tma: bool
     supports_wgmma: bool
+    # Per-thread asynchronous global-to-shared copies (cp.async, sm80+).
+    supports_cp_async: bool = True
+    # Warp-level tensor-core MMA (mma.sync m16n8k16, sm80+).
+    supports_warp_mma: bool = True
+    # Blackwell's tcgen05 MMA with tensor memory (sm100/sm103).
+    supports_tcgen05: bool = False
 
 
 @dataclass(frozen=True)
@@ -125,6 +131,33 @@ class PipelineContract:
 
 
 @dataclass(frozen=True)
+class SyncContract:
+    """How a body takes part in counted (barrier-free) producer/consumer
+    hand-offs inside one barrier interval.
+
+    A producer publishes one release counter per ``publish_block_elements``
+    elements of its output's last axis once they are stored (0: it does not
+    publish). A consumer with ``supports_counted_wait`` can wait on its
+    activation producer's counters instead of a grid barrier: ``"self"`` in
+    its own K loop, ``"ring"`` in the producer warp's B loader (so only when
+    the kernel has the ring). ``required_wait_block``, when nonzero, is the
+    only producer block it can wait on (the ring's 64-column K tiles)."""
+
+    publish_block_elements: int = 0
+    supports_counted_wait: bool = False
+    required_wait_block: int = 0
+    wait_mechanism: str = "none"  # "none" | "self" | "ring"
+
+    def __post_init__(self) -> None:
+        if self.wait_mechanism not in {"none", "self", "ring"}:
+            raise ValueError(f"unknown wait mechanism {self.wait_mechanism!r}")
+        if self.supports_counted_wait and self.wait_mechanism == "none":
+            raise ValueError("a counted wait needs a wait mechanism")
+        if self.publish_block_elements < 0 or self.required_wait_block < 0:
+            raise ValueError("sync blocks must be nonnegative")
+
+
+@dataclass(frozen=True)
 class ScratchContract:
     owner: str
     size_bytes: int
@@ -160,6 +193,8 @@ class BodyConfig:
     completion: CompletionContract
     evidence: ResourceEvidence
     entrypoint: DeviceEntry = DeviceEntry()
+    # Counted producer/consumer hand-offs (schedule._count_gemm_inputs).
+    sync: SyncContract = SyncContract()
     # Providers may prioritize a compatible implementation over the default
     # cost ordering. Zero retains the generic planner's normal ordering.
     selection_priority: int = 0

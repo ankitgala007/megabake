@@ -635,19 +635,10 @@ def install_stall_hook() -> None:
     _STALL_HOOK_INSTALLED = True
 
 
-@dsl_user_op
-def prefetch_l1(pointer, *, loc=None, ip=None):
+@cute.jit
+def prefetch_l1(pointer):
     """Prefetch the line holding a global ``pointer`` into L1."""
-    llvm.inline_asm(
-        res=None,
-        operands_=[pointer.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip)],
-        asm_string="prefetch.global.L1 [$0];",
-        constraints="l",
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
+    cute.arch.prefetch(pointer.llvm_ptr, cache_level="L1")
 
 
 @dsl_user_op
@@ -675,106 +666,6 @@ def bits_to_f32(bits, *, loc=None, ip=None):
     return cutlass.Float32(value)
 
 
-@dsl_user_op
-def cp_async_shared(shared_address, global_address, size: int, source_bytes, *, loc=None, ip=None):
-    """``cp.async`` of ``size`` bytes (4, 8 or 16) from a global ``address``
-    (Int64) to a shared one (Int32), zero-filling past ``source_bytes``
-    (0 reads nothing). The data does not pass through registers, so the
-    copies a thread keeps in flight do not depend on ptxas's register count
-    (decode attention's staged loops, attention_staged_enabled)."""
-    cache = "cg" if size == 16 else "ca"
-    llvm.inline_asm(
-        res=None,
-        operands_=[
-            cutlass.Int32(shared_address).ir_value(loc=loc, ip=ip),
-            cutlass.Int64(global_address).ir_value(loc=loc, ip=ip),
-            cutlass.Int32(source_bytes).ir_value(loc=loc, ip=ip),
-        ],
-        asm_string=f"cp.async.{cache}.shared.global [$0], [$1], {size}, $2;",
-        constraints="r,l,r,~{memory}",
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-def _i32_struct(count: int):
-    from .platform import ir
-
-    return llvm.StructType.get_literal([ir.IntegerType.get_signless(32)] * count)
-
-
-@dsl_user_op
-def ldmatrix_x4(shared_address, transpose: bool = False, *, loc=None, ip=None):
-    """``ldmatrix.sync.aligned.m8n8.x4`` (``.trans`` when ``transpose``):
-    lanes 8j..8j+7 give the 16-byte rows of matrix j; returns the four
-    32-bit registers (two BF16 each) of the warp-level fragment."""
-    from .platform import ir
-
-    i32 = ir.IntegerType.get_signless(32)
-    result = llvm.inline_asm(
-        _i32_struct(4),
-        [cutlass.Int32(shared_address).ir_value(loc=loc, ip=ip)],
-        "ldmatrix.sync.aligned.m8n8.x4" + (".trans" if transpose else "") + ".shared.b16 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,r,~{memory}",
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(cutlass.Int32(llvm.extractvalue(i32, result, [i], loc=loc, ip=ip)) for i in range(4))
-
-
-@dsl_user_op
-def mma_bf16_16816(a, b, c, *, loc=None, ip=None):
-    """``mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32``: ``a`` four
-    and ``b`` two 32-bit registers of BF16 pairs, ``c`` four FP32
-    accumulators; returns the four FP32 results (rows g and g + 8, columns
-    2t and 2t + 1 for lane 4g + t)."""
-    from .platform import ir
-
-    f32 = ir.F32Type.get()
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([f32] * 4),
-        [
-            *(cutlass.Int32(value).ir_value(loc=loc, ip=ip) for value in a),
-            *(cutlass.Int32(value).ir_value(loc=loc, ip=ip) for value in b),
-            *(cutlass.Float32(value).ir_value(loc=loc, ip=ip) for value in c),
-        ],
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
-        "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
-        has_side_effects=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(cutlass.Float32(llvm.extractvalue(f32, result, [i], loc=loc, ip=ip)) for i in range(4))
-
-
-@dsl_user_op
-def pack_bf16x2(low, high, *, loc=None, ip=None):
-    """Two FP32 values rounded to BF16 (round to nearest) in one 32-bit
-    register, ``low`` in the low half: an mma operand register."""
-    from .platform import ir
-
-    result = llvm.inline_asm(
-        ir.IntegerType.get_signless(32),
-        [
-            cutlass.Float32(high).ir_value(loc=loc, ip=ip),
-            cutlass.Float32(low).ir_value(loc=loc, ip=ip),
-        ],
-        "cvt.rn.bf16x2.f32 $0, $1, $2;",
-        "=r,f,f",
-        has_side_effects=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return cutlass.Int32(result)
-
-
 def attention_staged_enabled() -> bool:
     """Whether long-context decode attention stages its key and value rows
     through shared memory with ``cp.async`` (default on; read when the body
@@ -782,20 +673,12 @@ def attention_staged_enabled() -> bool:
     return os.environ.get("MEGABAKE_ATTENTION_STAGED", "1") == "1"
 
 
-@dsl_user_op
-def prefetch_tensormap(address, *, loc=None, ip=None):
-    """Prefetch the TMA descriptor at a global ``address`` (Int64), so a
-    later TMA copy does not fetch it on its critical path."""
-    llvm.inline_asm(
-        res=None,
-        operands_=[address.ir_value(loc=loc, ip=ip)],
-        asm_string="prefetch.tensormap [$0];",
-        constraints="l",
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
+@cute.jit
+def prefetch_tensormap(address: cutlass.Int64):
+    """Prefetch the TMA descriptor at a global ``address``, so a later TMA
+    copy does not fetch it on its critical path."""
+    pointer = cute.make_ptr(cutlass.Int8, address, cute.AddressSpace.generic, assumed_align=64)
+    cute.arch.prefetch(pointer.llvm_ptr, tensormap=True)
 
 
 @cute.jit
@@ -918,9 +801,11 @@ def admit_runtime(plan: KernelPlan) -> RuntimeAdmission:
     if target is None:
         raise InvalidRuntime("phase plan is missing target facts")
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if _architecture_number(plan.launch.architecture) != _architecture_number(
-        f"sm{properties.major}{properties.minor}"
-    ):
+    planned = _architecture_number(plan.launch.architecture)
+    current = _architecture_number(f"sm{properties.major}{properties.minor}")
+    # MEGABAKE_TARGET_ARCH plans for an older target on a newer device.
+    older_target = bool(os.environ.get("MEGABAKE_TARGET_ARCH")) and int(planned) <= int(current)
+    if planned != current and not older_target:
         raise InvalidRuntime(
             f"plan architecture {plan.launch.architecture} does not match the current device"
         )

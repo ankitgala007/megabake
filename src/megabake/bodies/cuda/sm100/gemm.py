@@ -132,8 +132,10 @@ def _sm100_tma_candidate(program, base, target, policy, paired, fused=False):
         feature_tile = measured[0]
     token_setting = os.environ.get("MEGABAKE_SM100_TOKEN_TILE", "8")
     token_tile = int(token_setting) if token_setting in {"8", "16", "32"} else 8
-    row_setting = os.environ.get("MEGABAKE_SM100_TCGEN_MAX_ROWS", "32")
-    max_rows = int(row_setting) if row_setting in {"32", "64", "128"} else 32
+    # Token rows the tcgen05 body takes: past 32, so a 128-token prefill's
+    # GEMMs stay on tcgen05 (the tuner already measured them at 128).
+    row_setting = os.environ.get("MEGABAKE_SM100_TCGEN_MAX_ROWS", "128")
+    max_rows = int(row_setting) if row_setting in {"32", "64", "128", "256"} else 128
     if (
         not 1 <= rows <= max_rows
         or columns < 128

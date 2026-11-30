@@ -8,7 +8,7 @@ from .bodies.interface import TargetFacts
 from .graph import DTYPE_BYTES, ComputeGraph
 from .plan import (
     BodySelectionPlan,
-    CuTeLayout,
+    TensorBufferLayout,
     KernelPlan,
     TileMap,
 )
@@ -37,7 +37,7 @@ class GlobalStorageAssignment:
     size_bytes: int
     required_bytes: int
     alignment_bytes: int
-    layout: CuTeLayout
+    layout: TensorBufferLayout
     lifetime: StorageLifetime
 
 
@@ -46,7 +46,7 @@ class TensorBinding:
     value_id: str
     storage_id: str
     kind: str
-    layout: CuTeLayout | None
+    layout: TensorBufferLayout | None
     region_ids: tuple[str, ...] = ()
     binding_name: str | None = None
     aliases: tuple[str, ...] = ()
@@ -480,7 +480,7 @@ class _WorkspaceRequest:
     size_bytes: int
     required_bytes: int
     alignment_bytes: int
-    layout: CuTeLayout
+    layout: TensorBufferLayout
     lifetime: StorageLifetime
 
 
@@ -488,7 +488,7 @@ def _make_workspace_request(
     storage_id: str,
     value_id: str,
     producer_region_id: str,
-    layouts: tuple[CuTeLayout, ...],
+    layouts: tuple[TensorBufferLayout, ...],
     reader_region_ids: tuple[str, ...],
     phases: tuple[ScheduledPhase, ...],
 ) -> _WorkspaceRequest:
@@ -693,7 +693,7 @@ def _make_boundary_binding(
         if layout is not None:
             break
     if layout is None and value.shape is not None and value.strides is not None:
-        layout = CuTeLayout(
+        layout = TensorBufferLayout(
             dtype=value.dtype or "unknown",
             shape=value.shape,
             strides=value.strides,
@@ -721,13 +721,13 @@ def _make_boundary_binding(
     )
 
 
-def _value_shaped(layout: CuTeLayout, value: Any) -> CuTeLayout:
+def _value_shaped(layout: TensorBufferLayout, value: Any) -> TensorBufferLayout:
     """``layout`` in ``value``'s own shape when it is a dense reshape of it:
     a GEMM with a fused epilogue writes its consumer's result as the 2-D GEMM
     output, while other regions index the value in its graph shape."""
     if value.shape is None or value.strides is None or tuple(value.shape) == layout.shape:
         return layout
-    shaped = CuTeLayout(
+    shaped = TensorBufferLayout(
         layout.dtype, tuple(value.shape), tuple(value.strides), layout.alignment_bytes
     )
     return shaped if layout.same_dense_memory(shaped) else layout
@@ -913,7 +913,7 @@ def _phase_values(phase: ScheduledPhase, selection: BodySelectionPlan) -> tuple[
     return tuple(dict.fromkeys((*selected.inputs, *selected.outputs)))
 
 
-def _layout_size_bytes(layout: CuTeLayout) -> int:
+def _layout_size_bytes(layout: TensorBufferLayout) -> int:
     element_count = 1 + sum(
         (dimension - 1) * stride
         for dimension, stride in zip(layout.shape, layout.strides, strict=True)

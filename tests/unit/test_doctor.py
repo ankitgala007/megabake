@@ -58,7 +58,7 @@ def test_supported_gpu_and_toolkit_pass(monkeypatch):
 
 @pytest.mark.parametrize(
     ("capability", "nvcc_release", "failing"),
-    [((8, 0), "13.0", "GPU"), ((9, 0), "12.8", "nvcc")],
+    [((7, 5), "13.0", "GPU"), ((9, 0), "12.8", "nvcc")],
 )
 def test_unsupported_gpu_or_toolkit_is_reported(monkeypatch, capability, nvcc_release, failing):
     _fake_cuda_machine(monkeypatch, capability=capability, nvcc_release=nvcc_release)

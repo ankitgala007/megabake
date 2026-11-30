@@ -688,23 +688,29 @@ def _counted_source(
 ) -> str | None:
     """The region whose counters ``phase`` can wait on instead of a barrier:
     the single producer of its activation (the program's first load), whose
-    output is exactly the K extent the consumer reduces over."""
+    output is exactly the K extent the consumer reduces over.
+
+    Both sides say what they can do in their ``BodyConfig.sync``: the
+    consumer whether and where it waits (its own K loop, or the producer
+    ring's B loader, which needs the kernel to have the ring), the producer
+    how many output columns each of its counters covers."""
     if selected_by_region is None or phase.recompute:
         return None
-    if phase.body.provider not in {"g0_range", "gemv"}:
-        # Only GEMM/GEMV consumers wait on counters; other phases may store
+    sync = phase.body.sync
+    if not sync.supports_counted_wait:
+        # Only bodies that wait on counters qualify; other phases may store
         # 0-dim values (StaticCache's per-layer length counters).
         return None
     program = selected_by_region[phase.region_id].program
-    if not program.store.shape:
+    if program.family != "contraction" or not program.store.shape:
         return None
     rows = program.store.shape[0]
-    if phase.body.provider == "g0_range":
-        if not (counted_gemm_enabled() and ring and _counted_consumer_body(phase.body, rows)):
+    if sync.wait_mechanism == "ring":
+        if not (counted_gemm_enabled() and ring and rows <= phase.body.tiles.cta_shape[0]):
             return None
-    elif phase.body.provider != "gemv" or not counted_gemv_enabled():
+    elif sync.wait_mechanism != "self":
         return None
-    if rows != 1 and (phase.body.provider != "g0_range" or not counted_batch_enabled()):
+    if rows != 1 and (sync.wait_mechanism != "ring" or not counted_batch_enabled()):
         return None
     activation = program.loads[0].value_id
     sources = [
@@ -717,39 +723,34 @@ def _counted_source(
     producer = selected_by_region.get(sources[0].producer_region_id)
     if producer is None:
         return None
+    block = producer.body.sync.publish_block_elements
+    if block <= 0 or (sync.required_wait_block and block != sync.required_wait_block):
+        return None
     reduction = next(
         domain.size for domain in program.iteration_domains if domain.axis in program.reduction_axes
     )
-    if producer.body.provider == "g0_range":
-        if not _counted_producer_body(producer.body):
+    shape = tuple(producer.program.store.shape)
+    if producer.program.family == "contraction":
+        # Column tiles: the producer's token tile holds every row, so one
+        # counter per block of output columns means the whole block.
+        if shape != (rows, reduction) or rows > producer.body.tiles.cta_shape[0]:
             return None
-        if tuple(producer.program.store.shape) != (rows, reduction):
-            return None
-        if rows > producer.body.tiles.cta_shape[0]:
-            return None
-    elif (
-        phase.body.provider == "gemv"
-        and producer.body.provider == "gemv"
-        and tuple(producer.program.store.shape) == (1, reduction)
-    ):
-        pass
-    elif phase.body.provider == "gemv" and counted_attention_producer(producer):
-        if _numel(producer.program.store.shape) != reduction:
+    elif sync.wait_mechanism == "self" and rows == 1:
+        # Per-head counters (decode attention): the flattened output is the
+        # consumer's K.
+        if _numel(shape) != reduction:
             return None
     else:
+        # The ring's B loader reads 64-column tiles of a GEMM output only.
         return None
     return sources[0].producer_region_id
 
 
 def counter_block(producer) -> int:
-    """Consumer K elements one producer counter covers: a GEMM output tile
-    (64 columns), a GEMV output tile (its rows, a multiple of 4) or one
-    attention head (head_dim)."""
-    if producer.body.provider == "g0_range":
-        return 64
-    if producer.body.provider == "gemv":
-        return producer.body.tiles.cta_shape[1]
-    return producer.program.store.shape[-1]
+    """Consumer K elements one producer counter covers (the producer's
+    ``sync.publish_block_elements``): a GEMM output tile (64 columns), a GEMV
+    output tile (its rows, a multiple of 4) or one attention head (head_dim)."""
+    return producer.body.sync.publish_block_elements
 
 
 def _decode_attention(program) -> bool:
@@ -760,31 +761,11 @@ def _decode_attention(program) -> bool:
 
 def counted_attention_producer(producer) -> bool:
     """Split-context decode attention with a contiguous row-major output,
-    which publishes a counter per query head once its row is final."""
-    from .bodies.cuda.sm90.attention import split_decode_head_dim
-
-    store = producer.program.store
-    shape = tuple(store.shape)
-    loads = {ld.id for ld in producer.program.loads}
-    # Decode over a bounded slice of its K/V (an inferred valid length),
-    # read-only or with absorbed scatters: emit_attention_body sends both to
-    # the split-context body.
-    is_split_decode = (
-        producer.body.name in {"attention_stateful_decode_rows", "attention_decode_rows"}
-        and "attention:valid_length" in loads
-    )
-    contiguous_rows = (
-        len(shape) == 3
-        and len(store.strides) == 3
-        and store.strides[0] == shape[1] * shape[2]
-        and store.strides[2] == 1
-        and (shape[1] == 1 or store.strides[1] == shape[2])
-    )
+    which publishes a counter per query head once its row is final
+    (``attention_common.attention_sync_contract``)."""
     return (
-        producer.body.provider == "attention"
-        and is_split_decode
-        and contiguous_rows
-        and split_decode_head_dim(shape[-1])
+        producer.program.family == "attention"
+        and producer.body.sync.publish_block_elements > 0
     )
 
 
@@ -799,24 +780,9 @@ def _counted_producer(phase: ScheduledPhase) -> bool:
     return _counted_producer_body(phase.body) and not phase.recompute
 
 
-def _counted_consumer_body(body: BodyConfig, rows: int) -> bool:
-    """A swapAB GEMM whose B loader can wait on counters: unsplit, or (at
-    MEGABAKE_COUNTED_BATCH=1) split-K, which waits per K tile of its range.
-    Its token tile must hold every row."""
-    if not body.name.startswith("g0_range_swapab_") or rows > body.tiles.cta_shape[0]:
-        return False
-    return _counted_producer_body(body) or counted_batch_enabled()
-
-
 def _counted_producer_body(body: BodyConfig) -> bool:
-    """An unsplit swapAB GEMM, which publishes a counter per output tile."""
-    import re
-
-    return (
-        body.provider == "g0_range"
-        and body.name.startswith("g0_range_swapab_")
-        and re.search(r"_k\d+(?=_|$)", body.name) is None
-    )
+    """A body that publishes counters for counted consumers."""
+    return body.sync.publish_block_elements > 0
 
 
 def simulate_phase_schedule(schedule: PhaseSchedule) -> ScheduleSimulation:

@@ -7,7 +7,11 @@ split-context decode body writes after each CTA-wide sync (see
 attention layer of the last call.
 
     MEGABAKE_ATTENTION_STAMPS=1 .venv/bin/python tools/attention_stages.py \
-        --model unsloth/Llama-3.2-1B-Instruct --context 100 --capacity 256
+        --model meta-llama/Llama-3.2-1B --attention sdpa --context 1024
+
+The decode cell is the benchmark's (``full_model.decode_setup``, the
+unmodified Hugging Face model over a StaticCache, captured through
+``compile_same_post_grad``); every profiled call runs at ``--context``.
 
 Stage k is the time from stamp k-1 (0 = item start) to stamp k:
 1 stage query/new key (RoPE prologue), 2 scores + max, 3 chunk max,
@@ -34,9 +38,9 @@ import torch  # noqa: E402
 _argv, sys.argv = sys.argv, [*sys.argv, "--cta"]
 import tools.phase_profile as pp  # noqa: E402
 sys.argv = _argv
-from megabake import make_backend  # noqa: E402
+from megabake.benchmark_harness import compile_same_post_grad  # noqa: E402
 from megabake.bodies.cuda import attention_common as attention_module  # noqa: E402
-from benchmarks.full_model import _load, decode_module  # noqa: E402
+from benchmarks.full_model import ATTENTIONS, _ArgmaxWrapper, _probe_cudnn_sdp, decode_setup  # noqa: E402
 
 STAGES = ("stage_qk", "scores_max", "chunk_max", "exp_sum", "exchange", "probabilities",
           "value_sum", "value_merge", "kv_append")
@@ -45,41 +49,33 @@ STAGES = ("stage_qk", "scores_max", "chunk_max", "exp_sum", "exchange", "probabi
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", required=True)
-    parser.add_argument("--capacity", type=int, default=256)
+    parser.add_argument("--attention", choices=ATTENTIONS, default="sdpa")
+    parser.add_argument("--capacity", type=int, help="StaticCache slots (default: context + 64)")
     parser.add_argument("--context", type=int, default=100)
     parser.add_argument("--calls", type=int, default=9)
     parser.add_argument("--batch", type=int, default=1, help="decode batch (sequences in lockstep)")
+    parser.add_argument("--argmax", action="store_true")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    if args.context + 2 * args.calls + 4 > args.capacity:
-        raise SystemExit("--capacity must exceed --context + 2 * --calls + 4")
-    model = _load(args.model, None, "eager")
-    backend = make_backend(mode="decode", compile_kernel=True, cache=False, scheduler="phase",
-                           **({"dump_dir": os.environ["X_DUMP_DIR"]} if os.environ.get("X_DUMP_DIR") else {}))
+    capacity = args.capacity or args.context + 64
+    _probe_cudnn_sdp()
+    setup = decode_setup(args.model, None, args.attention, args.context, capacity, args.batch, calls=1)
+    target = _ArgmaxWrapper(setup.model).eval() if args.argmax else setup.model
+    kwargs = setup.call_kwargs(0)
+    setup.reset_counters()
     with torch.no_grad():
-        stateful, shapes = decode_module(model, args.capacity, args.batch)
-        state = [torch.zeros(s, device="cuda", dtype=d) for layer in shapes for s, d in layer]
-        token = torch.full((args.batch, 1), 504, device="cuda")
-        compiled_model = torch.compile(stateful, backend=backend, fullgraph=True, dynamic=False)
-        for tensor in state:
-            if tensor.dtype == torch.int32 and tensor.numel() == 1:
-                tensor.fill_(args.context)
-        position = [args.context]
-
-        def run():
-            position_ids = torch.tensor([[position[0]]], device="cuda")
-            position[0] += 1
-            return compiled_model(token, position_ids, *state)
-
-        run()
-        callable_ = backend.megabake_last_callable
-        compiled = backend.megabake_last_compiled
-        for _ in range(3):
+        same = compile_same_post_grad(target, (), kwargs, mode="decode", cudagraphs=False, variants=("megabake",))
+        if "megabake" in same.errors:
+            raise SystemExit(f"MegaBake did not compile: {same.errors['megabake']}")
+        callable_ = same.compiled["megabake"]
+        compiled = same.megabake_compiled
+        run = pp._Runner(same, kwargs, setup.reset_counters)
+        for _ in range(4):
             run()
         cta = pp.cta_profile(callable_, compiled, run, args.calls)
         from megabake.machine import machine_model
 
-        valid = args.context + 4 + args.calls
+        valid = args.context + 1
         sol = pp.sol_accounting(compiled, cta, machine_model(), valid)
         kernel_us = pp._kernel_device_us(run, args.calls)
         attention = [

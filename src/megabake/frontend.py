@@ -17,7 +17,12 @@ from .diagnostics import CompilerError
 from .fx_handler.utils import dump_graph
 
 PINNED_TORCH = (2, 14)
-SUPPORTED_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3), (12, 0), (12, 1)})
+# Ampere (cp.async + warp MMA), Ada, Hopper, and Blackwell datacenter and
+# consumer parts: every target the universal contraction and warp-MMA
+# attention bodies run on (TMA/WGMMA/tcgen05 bodies need their generations).
+SUPPORTED_CAPABILITIES = frozenset(
+    {(8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (10, 3), (12, 0), (12, 1)}
+)
 
 
 @dataclass

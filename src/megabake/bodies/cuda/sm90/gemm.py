@@ -30,6 +30,7 @@ from ...interface import (
     ScratchContract,
     SelectionPolicy,
     SemanticContract,
+    SyncContract,
     TargetFacts,
     TensorLayout,
     TileContract,
@@ -903,6 +904,23 @@ def compile_g0_range_gemm(body, a, b, c, max_active_clusters, stream):
     )
 
 
+def g0_sync_contract(swap_ab: bool, splits: int) -> SyncContract:
+    """A swapAB tile publishes one counter per 64 output columns once it is
+    stored, unless split-K (its partials are not final). A swapAB GEMM waits
+    on 64-column producer blocks in the ring's B loader: unsplit, or split-K
+    with MEGABAKE_COUNTED_BATCH=1 (schedule.counted_batch_enabled)."""
+    from ....schedule import counted_batch_enabled
+
+    if not swap_ab:
+        return SyncContract()
+    return SyncContract(
+        publish_block_elements=64 if splits == 1 else 0,
+        supports_counted_wait=splits == 1 or counted_batch_enabled(),
+        required_wait_block=64,
+        wait_mechanism="ring",
+    )
+
+
 def _g0_config(
     region: Region,
     program,
@@ -916,6 +934,7 @@ def _g0_config(
     paired: bool = False,
 ) -> BodyConfig:
     return BodyConfig(
+        sync=g0_sync_contract(swap_ab, splits),
         provider=G0RangeBodyProvider.provider_name,
         name=(
             f"g0_range_{'swapab_' if swap_ab else ''}{tile[0]}x{tile[1]}"

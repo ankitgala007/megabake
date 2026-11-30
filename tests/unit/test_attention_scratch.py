@@ -41,7 +41,9 @@ def _attention_region(keys: int) -> Region:
 
 
 @pytest.mark.parametrize("keys", [1024, 16384])
-def test_prefill_scratch_does_not_grow_with_the_keys(keys):
+def test_prefill_scratch_does_not_grow_with_the_keys(keys, monkeypatch):
+    # The scalar row body (the tensor-core prefill body has its own test below).
+    monkeypatch.setenv("MEGABAKE_PREFILL_MMA", "0")
     region = _attention_region(keys)
     provider = AttentionBodyProvider()
     proposed = provider.get_candidates(region, _target(), SelectionPolicy(mode="prefill"))
@@ -57,3 +59,18 @@ def test_prefill_scratch_does_not_grow_with_the_keys(keys):
     assert f"cutlass.range(key_start, key_stop, {PREFILL_KV_TILE})" in body.source
     # The causal bound stops each row's key loop at its own query.
     assert "causal_stop" in body.source
+
+
+@pytest.mark.parametrize("keys", [1024, 16384])
+def test_tensor_core_prefill_scratch_does_not_grow_with_the_keys(keys):
+    from megabake.bodies.cuda.attention_common import prefill_mma_scratch_bytes
+
+    region = _attention_region(keys)
+    provider = AttentionBodyProvider()
+    policy = SelectionPolicy(mode="prefill", table_launch=True)
+    (config,) = provider.get_candidates(region, _target(), policy).configurations
+    # Q rows of four warps plus a K and a V tile of 64 keys: 24 KiB at head_dim 64.
+    assert config.scratch.size_bytes == prefill_mma_scratch_bytes(64) == (64 + 128) * 128
+    body = provider.emit(region.tensor_programs[0], provider.widen(region.tensor_programs[0], config, 256))
+    ast.parse(body.source)
+    assert "mma_16816(" in body.source and "ldmatrix_x4(" in body.source

@@ -115,7 +115,11 @@ def test_prefill_at_16384_keys_runs_in_constant_scratch():
     exact = _exact(q, k, v, torch.ones(1, 1, 16, 16384, dtype=torch.bool, device="cuda"), cap=1e9)
     assert _rel(actual, exact) < 0.01
     (selected,) = [s for s in backend.megabake_last_compiled.plan.selection.selections if s.program.family == "attention"]
-    assert selected.body.scratch.size_bytes <= 4 * (128 + 64) * 4
+    # Constant in the keys: the row body's score tiles, or the tensor-core
+    # body's staged Q rows and one 64-key K and V tile (24 KiB at head_dim 64).
+    from megabake.bodies.cuda.attention_common import prefill_mma_scratch_bytes
+
+    assert selected.body.scratch.size_bytes <= max(4 * (128 + 64) * 4, prefill_mma_scratch_bytes(64))
 
 
 @pytest.mark.parametrize("kind", ["index_put_", "index_copy_", "slice_scatter"])

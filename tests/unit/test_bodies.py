@@ -489,9 +489,16 @@ def test_catalog_offers_a_target_the_generic_and_its_generation_providers():
     def names(target):
         return [provider.provider_name for provider in catalog.providers(target)]
 
-    assert names(_target()) == ["generic", "g0_range", "gemv", "attention"]
-    assert names(_target(architecture="sm100")) == ["generic", "blackwell_mma", "sm100_attention"]
-    assert names(_target(architecture="sm80")) == ["generic"]
+    assert names(_target()) == ["generic", "g0_range", "contraction", "gemv", "attention"]
+    assert names(_target(architecture="sm100")) == [
+        "generic",
+        "blackwell_mma",
+        "contraction",
+        "sm100_attention",
+        "sm80_attention",
+    ]
+    assert names(_target(architecture="sm80")) == ["generic", "contraction", "sm80_attention"]
+    assert names(_target(architecture="sm75")) == ["generic"]
     assert catalog.provider("attention").provider_name == "attention"
 
     class Model(torch.nn.Module):

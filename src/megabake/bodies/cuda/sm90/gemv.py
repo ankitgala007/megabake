@@ -39,6 +39,7 @@ from ...interface import (
     ScratchContract,
     SelectionPolicy,
     SemanticContract,
+    SyncContract,
     TargetFacts,
     TileContract,
     access_effects,
@@ -116,6 +117,18 @@ def interval_gemv_rows(columns: list[int], workers: int) -> int | None:
     return None
 
 
+def gemv_sync_contract(rows: int) -> SyncContract:
+    """A GEMV tile publishes one counter per ``rows`` output columns, and
+    waits on any producer block in its own K loop (MEGABAKE_COUNTED_GEMV)."""
+    from ....schedule import counted_gemv_enabled
+
+    return SyncContract(
+        publish_block_elements=rows,
+        supports_counted_wait=counted_gemv_enabled(),
+        wait_mechanism="self",
+    )
+
+
 def gemv_with_rows(config: BodyConfig, rows: int) -> BodyConfig:
     """``config`` with ``rows`` output columns per tile."""
     warps = config.participants.participating_threads // 32
@@ -134,6 +147,7 @@ def gemv_with_rows(config: BodyConfig, rows: int) -> BodyConfig:
             work_partition=f"{rows} output columns per CTA, K split over its threads",
         ),
         scratch=replace(config.scratch, size_bytes=warps * rows * scratch_ways * 4),
+        sync=replace(config.sync, publish_block_elements=rows),
     )
 
 
@@ -445,6 +459,7 @@ def gemv_config(
         rows = max(4, min(rows, GEMV_PAIRED_MAX_ROWS) // 4 * 4)
     epilogue = len(program.loads) > 2
     return BodyConfig(
+        sync=gemv_sync_contract(rows),
         provider=GemvBodyProvider.provider_name,
         name=f"gemv_r{rows}" + ("_paired" if paired else "") + ("_epilogue" if epilogue else ""),
         semantic=SemanticContract(

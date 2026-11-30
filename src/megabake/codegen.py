@@ -6,6 +6,7 @@ import inspect
 import itertools
 import json
 import math
+import os
 import textwrap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -30,6 +31,12 @@ from .bodies.cuda.sm90.gemm import (
     table_gemm_shared_bytes,
 )
 from .bodies.cuda.sm90.cutlass_gemm import gemm_stamp_address
+from .bodies.cuda.contraction import (
+    interval_warp_row_columns,
+    is_warp_row_body,
+    warp_row_prefetch_geometry,
+    warp_row_with_columns,
+)
 from .bodies.cuda.sm90.gemv import gemv_interval_rows_enabled, gemv_with_rows, interval_gemv_rows
 from .bodies.interface import (
     BodyConfig,
@@ -46,7 +53,7 @@ from .ir import (
     TensorStore,
 )
 from .memory import _round_up, verify_plan
-from .plan import ConversionBody, CuTeLayout, KernelPlan, SelectedBody
+from .plan import ConversionBody, TensorBufferLayout, KernelPlan, SelectedBody
 from .runtime import (
     CTA_TIMER,
     CTA_TIMER_PHASES,
@@ -211,6 +218,11 @@ _CUTLASS_TYPES = {
 }
 
 
+# Target architectures codegen emits megakernels for (compiler.SUPPORTED_ARCHITECTURES).
+CODEGEN_ARCHITECTURES = frozenset(
+    {"sm80", "sm86", "sm89", "sm90a", "sm100", "sm103", "sm120", "sm121"}
+)
+
 def emit_cute(
     plan: KernelPlan,
     output_dir: Path | str | None = Path("artifacts/generated"),
@@ -226,8 +238,10 @@ def emit_cute(
     descriptors as kernel parameters.
     """
     verify_plan(plan)
-    if plan.launch.architecture not in {"sm90a", "sm100", "sm103", "sm120", "sm121"}:
-        raise UnsupportedCodegen("codegen supports SM90 and Blackwell plans only")
+    if plan.launch.architecture not in CODEGEN_ARCHITECTURES:
+        raise UnsupportedCodegen(
+            "codegen supports Ampere SM80/86, Ada SM89, Hopper SM90 and Blackwell plans only"
+        )
     if event_schedule is not None or not table:
         for phase in plan.phases:
             gemm_impl = table_gemm(phase.body.provider)
@@ -774,7 +788,10 @@ def _emit_table_module(
     has_gemm = has_gemm or gemm_impl is not None
     selected = {
         selection.region_id: (
-            _widened_selection(selection, plan.launch.threads_per_block) if has_gemm else selection
+            # Every body runs with the launch's CTA: a 256-thread warp-row
+            # contraction and a 128-thread attention share one launch even
+            # without a table GEMM (whose bodies used to force the widening).
+            _widened_selection(selection, plan.launch.threads_per_block)
         )
         for selection in plan.selection.selections
     }
@@ -787,21 +804,25 @@ def _emit_table_module(
                 continue
             members = [
                 item for item in plan.phases[start : index + 1]
-                if item.body.provider == "gemv" and not item.recompute and not item.counted
+                if is_warp_row_body(item.body) and not item.recompute and not item.counted
             ]
             start = index + 1
-            if len(members) < 2:
+            if len(members) < 2 or len({item.body.provider for item in members}) != 1:
                 continue
-            rows = interval_gemv_rows(
-                [selected[item.region_id].program.store.shape[1] for item in members],
-                plan.launch.grid_size,
+            rows = _interval_row_columns(
+                [selected[item.region_id] for item in members], plan.launch.grid_size
             )
             if rows is None:
                 continue
             for item in members:
                 current = selected[item.region_id]
                 if rows > current.body.tiles.cta_shape[1]:
-                    selected[item.region_id] = replace(current, body=gemv_with_rows(current.body, rows))
+                    selected[item.region_id] = replace(
+                        current, body=_with_row_columns(current.body, rows)
+                    )
+    # A multi-round warp-row producer and the warp-row consumer that counts on
+    # it share their interval's CTAs (_partition_counted_intervals).
+    partitions = _partition_counted_intervals(plan, selected)
     tensor_arguments = tuple(
         TensorArgument(
             f"tensor_{index}",
@@ -905,6 +926,11 @@ def _emit_table_module(
     # attention producer per query head (head_publish_bases, the phase table's
     # last column, since its columns 4 and 5 locate its phase scratch).
     publish_bases: dict[int, int] = {}
+    # Warp-row phases' weight geometry, for the L2 prefetch at the start of
+    # their barrier interval (_l2_prefetch_rows).
+    prefetch_geometry: dict[int, tuple[int, ...]] = {}
+    # The widest head of a decode attention body that stages K/V rows.
+    staged_head_dim = 0
     head_publish_bases: dict[int, int] = {}
     gemm_wait_bases: dict[int, int] = {}
     gemv_wait_bases: dict[int, int] = {}
@@ -914,21 +940,25 @@ def _emit_table_module(
     for phase in plan.phases:
         if not phase.counted:
             continue
-        if phase.body.provider not in {"g0_range", "gemv"} or len(phase.counted) != 1:
+        sync = phase.body.sync
+        if not sync.supports_counted_wait or len(phase.counted) != 1:
             raise UnsupportedCodegen(f"phase {phase.index} cannot count on its producers")
         producer = selected[phase.counted[0]]
         producer_index = phase_of_region[phase.counted[0]].index
         offset = STALL_COUNTER_SLOTS + wait_counters
         block = counter_block(producer)
-        if producer.body.provider in {"g0_range", "gemv"}:
+        column_tiles = producer.program.family == "contraction" and block > 0
+        if column_tiles:
             publish_bases[producer_index] = offset
         elif counted_attention_producer(producer):
             head_publish_bases[producer_index] = offset
         else:
             raise UnsupportedCodegen(f"phase {phase.index} counts on an unsupported producer")
-        if phase.body.provider == "g0_range":
-            if block != 64:
-                raise UnsupportedCodegen(f"GEMM phase {phase.index} waits on 64-column tiles only")
+        if sync.wait_mechanism == "ring":
+            if sync.required_wait_block and block != sync.required_wait_block:
+                raise UnsupportedCodegen(
+                    f"GEMM phase {phase.index} waits on {sync.required_wait_block}-column tiles only"
+                )
             gemm_wait_bases[phase.index] = offset
         else:
             gemv_wait_bases[phase.index] = offset
@@ -937,7 +967,7 @@ def _emit_table_module(
         # every row, schedule._counted_source); attention per row and head.
         wait_counters += (
             -(-producer.program.store.shape[-1] // block)
-            if producer.body.provider in {"g0_range", "gemv"}
+            if column_tiles
             else -(-math.prod(producer.program.store.shape) // block)
         )
 
@@ -1127,22 +1157,22 @@ def _emit_table_module(
         # to fit on the CTAs the attention leaves free, so no CTA runs both
         # and its weight loads overlap the attention.
         if (
-            phase.body.provider == "gemv"
+            is_warp_row_body(phase.body)
             and phase.counted
             and gemv_interval_rows_enabled()
-            and selected[phase.counted[0]].body.provider == "attention"
+            and selected[phase.counted[0]].program.family == "attention"
         ):
             producer_tiles = phase_tiles[phase_of_region[phase.counted[0]].index]
             free = plan.launch.grid_size - producer_tiles
             if free * 2 >= plan.launch.grid_size:
-                rows = interval_gemv_rows([selection.program.store.shape[1]], free)
+                rows = _interval_row_columns([selection], free)
                 if rows is not None and rows > selection.body.tiles.cta_shape[1]:
-                    selection = replace(selection, body=gemv_with_rows(selection.body, rows))
+                    selection = replace(selection, body=_with_row_columns(selection.body, rows))
                     selected[phase.region_id] = selection
         counting: dict[str, Any] = {}
         if phase.index in wait_blocks:
             counting["wait_block"] = wait_blocks[phase.index]
-        if phase.index in publish_bases and phase.body.provider == "gemv":
+        if phase.index in publish_bases and _self_publishing(phase.body):
             counting["publish_tile"] = True
         if phase.index in head_publish_bases:
             counting["publish_heads"] = True
@@ -1151,6 +1181,10 @@ def _emit_table_module(
             workers=plan.launch.grid_size,
             **counting,
         )
+        if is_warp_row_body(selection.body) and not phase.recompute:
+            prefetch_geometry[phase.index] = warp_row_prefetch_geometry(selection.program, selection.body)
+        if getattr(generated, "staging", False):
+            staged_head_dim = max(staged_head_dim, selection.program.store.shape[-1])
         scratch_floats = getattr(generated, "phase_floats", 0)
         scratch_counters = getattr(generated, "phase_counters", 0)
         if scratch_floats or scratch_counters:
@@ -1283,7 +1317,7 @@ def _emit_table_module(
                             if call_index == 0
                             and (
                                 phase.index in wait_blocks
-                                or (phase.index in publish_bases and phase.body.provider == "gemv")
+                                or (phase.index in publish_bases and _self_publishing(phase.body))
                             )
                             else "                (phase_floats, phase_counters, "
                             "phase_table[phase, 4], phase_table[phase, 5]"
@@ -1455,6 +1489,11 @@ def _emit_table_module(
         row = phase_rows[index]
         if phase.recompute:
             phase_rows[index] = (*row[:2], -1, *row[3:])
+            continue
+        if phase.index in partitions:
+            # Partitioned phases start at their share's first CTA.
+            cap, first = partitions[phase.index]
+            phase_rows[index] = (*row[:2], (offset + first) % plan.launch.grid_size, *row[3:])
             continue
         phase_rows[index] = (*row[:2], offset % plan.launch.grid_size, *row[3:])
         offset += phase_tiles[index]
@@ -1718,10 +1757,19 @@ def _emit_table_module(
     split_wait_column = head_publish_column + 1
     # With folded norms: the fold mode, slot base and slots per token.
     fold_column = split_wait_column + (2 if split_waits else 0)
+    # Then, with L2 weight prefetch, its targets (_l2_prefetch_rows).
+    prefetch_rows = _l2_prefetch_rows(plan, prefetch_geometry, phase_units)
+    prefetch_column = fold_column + (3 if fold_rows else 0)
+    # Then, with partitioned intervals, each phase's worker cap (0: all).
+    cap_column = prefetch_column + (len(_NO_PREFETCH) if prefetch_rows else 0)
     phase_table = tuple(
         row
         + (0,) * (width - len(row))
-        + (phase_units[plan.phases[index].index],)
+        + (
+            min(phase_units[plan.phases[index].index], partitions[plan.phases[index].index][0])
+            if plan.phases[index].index in partitions
+            else phase_units[plan.phases[index].index],
+        )
         + ((stream_issues.get(index, 0),) if streaming else ())
         + (head_publish_bases.get(plan.phases[index].index, 0),)
         + (
@@ -1734,6 +1782,8 @@ def _emit_table_module(
             else ()
         )
         + (fold_rows.get(plan.phases[index].index, (0, 0, 0)) if fold_rows else ())
+        + (prefetch_rows.get(index, _NO_PREFETCH) if prefetch_rows else ())
+        + ((partitions.get(plan.phases[index].index, (0, 0))[0],) if partitions else ())
         for index, row in enumerate(phase_rows)
     )
     # Resolved slot addresses: the slot behind each phase's tensor column
@@ -1771,7 +1821,12 @@ def _emit_table_module(
     scratch_plan = _representative_scratch_plan(plan, representative_phases)
     shared_source = _shared_scratch_source(scratch_plan, scratch_elements)
     scratch_prelude = _scratch_prelude(scratch_plan, scratch_elements)
-    shared_memory_bytes = plan.launch.dynamic_shared_memory_bytes
+    # Codegen may widen a body's scratch past the plan's (interval-wide or
+    # partitioned warp-row tiles take larger stage rings).
+    shared_memory_bytes = max(
+        plan.launch.dynamic_shared_memory_bytes,
+        _generic_scratch_bytes(scratch_plan, scratch_elements) + 1024,
+    )
     if has_gemm:
         if len(gemm_scratch_bytes) != 1 or (
             gemm_impl is None and len({key[0] for key in gemm_variants}) != 1
@@ -1909,6 +1964,23 @@ def _emit_table_module(
         if attention_staging_bytes
         else "    _attention_staging = None\n"
     )
+    if not attention_staging_bytes and staged_head_dim:
+        # No ring to lend from (every decode projection a warp-row
+        # contraction): staged attention gets a buffer of its own, as many
+        # stages as fit next to the other bodies' shared memory.
+        from .bodies.cuda.attention_common import DECODE_STAGED_KEYS, DECODE_STAGED_MAX, DECODE_STAGED_MIN
+
+        stage_bytes = DECODE_STAGED_KEYS * staged_head_dim * 2
+        budget = target.max_shared_memory_per_cta if target is not None else 227 * 1024
+        stages = min(DECODE_STAGED_MAX, (budget - shared_memory_bytes - 1024) // stage_bytes)
+        if stages >= DECODE_STAGED_MIN:
+            attention_staging_bytes = stages * stage_bytes
+            shared_memory_bytes += attention_staging_bytes + 128
+            attention_staging = (
+                "    _attention_staging = cutlass.utils.SmemAllocator().allocate_tensor(\n"
+                f"        cutlass.Int8, cute.make_layout({attention_staging_bytes}), 128\n"
+                "    ).iterator\n"
+            )
     gemm_scratch = (
         (
             "    _gemm_scratch = cutlass.utils.SmemAllocator().allocate(\n"
@@ -1987,11 +2059,28 @@ def _emit_table_module(
             f"phase_table[phase, {width + 1}]", sorted(streamed_variants), stall_timeout
         )
     )
+    if prefetch_rows and not streaming and stall_inject is None and not CTA_TIMER:
+        # Arrive, prefetch the next interval's warp-row weights into L2 while
+        # the other CTAs arrive, then wait (_l2_prefetch_rows).
+        phase_barrier = (
+            "            counting_grid_arrive(ready, workers)\n"
+            + _l2_prefetch_source(
+                prefetch_column, len(tensor_arguments), slot_width, plan.launch.threads_per_block
+            )
+            + f"            {_grid_barrier('_ordinal + phase_table[phase, 1]', 'phase', stall_timeout, wait_only=True)}\n"
+        )
     if _cta_arrival_stamps(len(plan.phases)) and not streaming and stall_inject is None:
         # CTA timer build: the same barrier, with its arrival stamped.
         phase_barrier = (
             f"            {_cta_timer_arrive(len(plan.phases))}\n"
-            f"            {_grid_barrier('_ordinal + phase_table[phase, 1]', 'phase', stall_timeout, wait_only=True)}\n"
+            + (
+                _l2_prefetch_source(
+                    prefetch_column, len(tensor_arguments), slot_width, plan.launch.threads_per_block
+                )
+                if prefetch_rows
+                else ""
+            )
+            + f"            {_grid_barrier('_ordinal + phase_table[phase, 1]', 'phase', stall_timeout, wait_only=True)}\n"
         )
     phase_table_width = len(phase_table[0])
     gemm_import = (
@@ -2013,18 +2102,23 @@ from cuda.bindings import driver as cuda
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.tensor import _Tensor
 
+from megabake.bodies.cuda.adapters.tile_scheduler import swizzled_tile_coordinates
+from megabake.bodies.cuda.warp_mma import (
+    a_fragment,
+    accumulator_fragment,
+    b_fragment,
+    cp_async_16,
+    ldmatrix_x4,
+    mma_16816,
+)
 from megabake.runtime import (
     checked_grid_barrier,
     checked_grid_wait,
     counting_grid_arrive,
     counting_grid_barrier,
     counting_grid_wait,
-    cp_async_shared,
     bits_to_f32,
     f32_to_bits,
-    ldmatrix_x4,
-    mma_bf16_16816,
-    pack_bf16x2,
     poll_at_least,
     prefetch_l1,
     publish_stall_base,
@@ -2118,20 +2212,14 @@ def megabake_kernel(
         _units = cute.arch.make_warp_uniform(phase_table[phase, {width}])
 {_cta_timer_stamp(f"{1 + 2 * len(plan.phases)} + phase", "        ") if 3 * len(plan.phases) + 1 <= CTA_TIMER_STRIDE else ""}        _rotated = (_block + workers - _rotation) % workers
         _workers = workers
-        if _rotation < 0:
+{_partition_source(cap_column) if partitions else ""}        if _rotation < 0:
             # A recompute phase: this CTA runs every tile itself.
             _rotated = cutlass.Int32(0)
             _workers = cutlass.Int32(1)
         if _rotated < _units:
 {dispatch}
-        if phase_table[phase, 2] < 0:
-            # Later TMA reads in this interval see the generic-proxy writes.
-            cute.arch.fence_proxy("async.global")
-{_descriptor_prefetch(runner_variants, paired_variants, len(plan.phases))}{_cta_timer_stamp("1 + 2 * phase", "        ", synchronize=True)}        if phase_table[phase, 1] != 0:
-{phase_barrier}{_phase_timer_stamp("phase", "            ")}        else:
-            # Independent phases share a barrier interval; the CTA still
-            # synchronizes before the next body reuses its shared scratch.
-            cute.arch.sync_threads()
+{_recompute_proxy_fence(plan)}{_descriptor_prefetch(runner_variants, paired_variants, len(plan.phases))}{_cta_timer_stamp("1 + 2 * phase", "        ", synchronize=True)}        if phase_table[phase, 1] != 0:
+{phase_barrier}{_phase_timer_stamp("phase", "            ")}{_interval_sync()}
 {_cta_timer_stamp("2 + 2 * phase", "        ", ordered=True)}
 
 @cute.jit
@@ -2567,6 +2655,219 @@ def _descriptor_prefetch(runner_variants, paired_variants, phases: int) -> str:
     return "\n".join(lines) + "\n"
 
 
+# L2 weight prefetch: between its arrival at a grid barrier and its wait,
+# every CTA prefetches into L2 the weight rows of the warp-row tiles it will
+# run in the next interval (its first tile of each), so they stream during
+# the barrier and the phases before them (the recomputed norm before q/k/v
+# and gate.up, decode attention before o, gate.up before the down projection
+# it counts on). Issued at the interval's start instead, the prefetch's
+# dependent table loads delayed every interval by ~2 us (Llama-3.2-1B decode
+# at 1,024 tokens: 1,258 -> 1,414 us); at the barrier it still cost more
+# than the early weights saved (1,249 -> 1,296 us, CTA-timer build,
+# 2026-11-30): the prefetches compete with the streams they precede and their
+# table loads delay the CTA's next interval. Off by default;
+# MEGABAKE_L2_PREFETCH=1 turns it on for experiments.
+L2_PREFETCH_TARGETS = 3
+_PREFETCH_COLUMNS = 8
+_NO_PREFETCH = (0,) * (L2_PREFETCH_TARGETS * _PREFETCH_COLUMNS)
+
+
+def l2_prefetch_enabled() -> bool:
+    return os.environ.get("MEGABAKE_L2_PREFETCH", "0") == "1"
+
+
+def _l2_prefetch_rows(
+    plan: KernelPlan, geometry: Mapping[int, tuple[int, ...]], units: Mapping[int, int]
+) -> dict[int, tuple[int, ...]]:
+    """Barrier phase position -> its prefetch columns: per target (phase
+    offset, weight column, second weight column or -1, rows per tile,
+    128-byte lines per row, row stride in bytes, tiles, rows), the first
+    L2_PREFETCH_TARGETS warp-row phases of the interval after the barrier."""
+    if not l2_prefetch_enabled() or not geometry:
+        return {}
+    rows: dict[int, tuple[int, ...]] = {}
+    barrier: int | None = None
+    targets: list[tuple[int, ...]] = []
+
+    def close() -> None:
+        if barrier is not None and targets:
+            entries = tuple(value for target in targets[:L2_PREFETCH_TARGETS] for value in target)
+            rows[barrier] = entries + (0,) * (len(_NO_PREFETCH) - len(entries))
+
+    for position, phase in enumerate(plan.phases):
+        if barrier is not None and phase.index in geometry:
+            info = geometry[phase.index]
+            targets.append((position - barrier, *info[:5], units[phase.index], info[5]))
+        if phase.barrier is not None:
+            close()
+            barrier, targets = position, []
+    return rows
+
+
+def _l2_prefetch_source(column: int, tensor_count: int, slot_width: int, threads: int) -> str:
+    """The prefetch block of a barrier (every CTA, after its arrival)."""
+    lines = [f"        if phase_table[phase, {column}] != 0:"]
+    for target in range(L2_PREFETCH_TARGETS):
+        base = column + target * _PREFETCH_COLUMNS
+        lines += [
+            f"            _pf_d = phase_table[phase, {base}]",
+            "            if _pf_d != 0:",
+            "                _pf_phase = phase + _pf_d",
+            "                _pf_tile = (_block + workers - phase_table[_pf_phase, 2]) % workers",
+            f"                if _pf_tile < phase_table[phase, {base + 6}]:",
+            f"                    _pf_rows = phase_table[phase, {base + 3}]",
+            f"                    _pf_lines = phase_table[phase, {base + 4}]",
+            f"                    _pf_stride = cutlass.Int64(phase_table[phase, {base + 5}])",
+            f"                    _pf_last = phase_table[phase, {base + 7}]",
+            "                    for _pf_way in cutlass.range_constexpr(2):",
+            f"                        _pf_column = phase_table[phase, {base + 1} + _pf_way]",
+            "                        if _pf_column >= 0:",
+            f"                            _pf_base = addresses[{tensor_count} + _pf_phase * {slot_width} + _pf_column]",
+            f"                            for _pf_i in cutlass.range(_thread, _pf_rows * _pf_lines, {threads}):",
+            "                                _pf_row = _pf_tile * _pf_rows + _pf_i // _pf_lines",
+            "                                if _pf_row < _pf_last:",
+            "                                    _pf_pointer = cute.make_ptr(",
+            "                                        cutlass.Int8,",
+            "                                        _pf_base + cutlass.Int64(_pf_row) * _pf_stride",
+            "                                        + cutlass.Int64(_pf_i % _pf_lines) * 128,",
+            "                                        cute.AddressSpace.gmem,",
+            "                                    )",
+            '                                    cute.arch.prefetch(_pf_pointer.llvm_ptr, cache_level="L2")',
+        ]
+    # Inside the barrier branch of the phase loop.
+    return textwrap.indent("\n".join(lines) + "\n", "    ")
+
+
+def counted_partition_enabled() -> bool:
+    """MEGABAKE_COUNTED_PARTITION=0 keeps every phase of an interval on all
+    CTAs (the consumer runs after its CTA's producer tiles)."""
+    return os.environ.get("MEGABAKE_COUNTED_PARTITION", "0") == "1"
+
+
+def _partition_counted_intervals(
+    plan: KernelPlan, selected: dict[str, SelectedBody]
+) -> dict[int, tuple[int, int]]:
+    """Phase index -> (worker cap, first CTA within its interval's rotation).
+
+    An interval whose only distributed phases are a warp-row producer with
+    more tiles than CTAs (Llama-3.2-1B's paired gate.up: 512 tiles) and the
+    warp-row consumer that counts on it (down) used to run the consumer on
+    every CTA after that CTA's producer tiles: its weights streamed only once
+    the producer was done, and its K loop then waited on the producer's last
+    tiles. Here the producer gets the first CTAs and the consumer the rest,
+    in proportion to their weight bytes, with one consumer tile per CTA, so
+    the consumer streams its weights while the producer runs and consumes
+    each activation block as it is published. ``selected`` gets the
+    consumer's resized body."""
+    from .bodies.cuda.contraction import WARP_ROW_PARTITION_MAX_ROWS, warp_row_with_columns
+
+    if not counted_partition_enabled():
+        return {}
+    workers = plan.launch.grid_size
+    partitions: dict[int, tuple[int, int]] = {}
+    start = 0
+    for position, phase in enumerate(plan.phases):
+        interval = plan.phases[start : position + 1]
+        if phase.barrier is None and position + 1 < len(plan.phases):
+            continue
+        start = position + 1
+        distributed = [item for item in interval if not item.recompute]
+        if len(distributed) != 2:
+            continue
+        producer, consumer = distributed
+        if consumer.counted != (producer.region_id,) or producer.counted:
+            continue
+        if not (is_warp_row_body(producer.body) and is_warp_row_body(consumer.body)):
+            continue
+        if producer.body.provider != "contraction" or consumer.body.provider != "contraction":
+            continue
+        made, used = selected[producer.region_id], selected[consumer.region_id]
+        produced = made.program.store.shape[1]
+        if -(-produced // made.body.tiles.cta_shape[1]) <= workers:
+            continue
+
+        def weight_bytes(selection: SelectedBody) -> int:
+            ways = 2 if "_paired" in selection.body.name else 1
+            reduction = selection.body.tiles.reduction_tile[0]
+            return ways * selection.program.store.shape[1] * reduction * 2
+
+        share = weight_bytes(used) / (weight_bytes(made) + weight_bytes(used))
+        consumer_ctas = min(workers - 8, max(8, round(workers * share)))
+        columns = used.program.store.shape[1]
+        warps = used.body.participants.participating_threads // 32
+        per_warp = -(-columns // (consumer_ctas * warps))
+        if per_warp > WARP_ROW_PARTITION_MAX_ROWS:
+            continue
+        body = warp_row_with_columns(used.body, per_warp * warps, max_rows=per_warp)
+        consumer_ctas = -(-columns // body.tiles.cta_shape[1])
+        selected[consumer.region_id] = replace(used, body=body)
+        producer_ctas = workers - consumer_ctas
+        partitions[producer.index] = (producer_ctas, 0)
+        partitions[consumer.index] = (consumer_ctas, producer_ctas)
+    return partitions
+
+
+def _partition_source(column: int) -> str:
+    """A partitioned phase runs on its own share of the CTAs (its worker cap)."""
+    return (
+        f"        _cap = phase_table[phase, {column}]\n"
+        "        if _cap > 0:\n"
+        "            _workers = _cap\n"
+    )
+
+
+def _interval_row_columns(selections: list[SelectedBody], workers: int) -> int | None:
+    """Columns per tile for warp-row bodies (one provider) that share an
+    interval, so their tiles together fit one round over ``workers`` CTAs."""
+    columns = [selection.program.store.shape[1] for selection in selections]
+    if selections[0].body.provider == "gemv":
+        return interval_gemv_rows(columns, workers)
+    return interval_warp_row_columns(
+        columns, workers, any("_paired" in selection.body.name for selection in selections)
+    )
+
+
+def _with_row_columns(body: BodyConfig, columns: int) -> BodyConfig:
+    if body.provider == "gemv":
+        return gemv_with_rows(body, columns)
+    return warp_row_with_columns(body, columns)
+
+
+def _recompute_proxy_fence(plan: KernelPlan) -> str:
+    """After a recompute phase, later TMA reads in its interval must see the
+    generic-proxy writes; targets without TMA (sm80-sm89) read none."""
+    target = plan.selection.target
+    if target is not None and not target.supports_tma:
+        return ""
+    return (
+        "        if phase_table[phase, 2] < 0:\n"
+        "            # Later TMA reads in this interval see the generic-proxy writes.\n"
+        '            cute.arch.fence_proxy("async.global")\n'
+    )
+
+
+def _self_publishing(body: Any) -> bool:
+    """A body that publishes its own column-tile counters from its K-loop
+    epilogue (a CUDA-core warp-row contraction), as opposed to a GEMM whose
+    epilogue's TMA store publishes through the table GEMM's runner."""
+    return body.sync.wait_mechanism == "self" and body.sync.publish_block_elements > 0
+
+
+def _interval_sync() -> str:
+    """The CTA sync after a phase without a grid barrier: independent phases
+    share a barrier interval, and the next body may reuse this one's shared
+    scratch. A CTA with no tile in the phase touched no scratch, so it skips
+    the sync (it synchronized after the last phase it worked in); the CTA
+    timer build keeps it, since its stamps assume every CTA synchronizes."""
+    condition = "else" if CTA_TIMER else "elif _rotated < _units"
+    return (
+        f"        {condition}:\n"
+        "            # Independent phases share a barrier interval; the CTA still\n"
+        "            # synchronizes before the next body reuses its shared scratch.\n"
+        "            cute.arch.sync_threads()\n"
+    )
+
+
 def _cta_timer_stamp(
     offset: str, indent: str, *, synchronize: bool = False, ordered: bool = False
 ) -> str:
@@ -2622,14 +2923,14 @@ def _phase_timer_stamp(slot: int | str, indent: str) -> str:
     )
 
 
-def _value_layout(plan: KernelPlan, value_id: str) -> CuTeLayout | None:
+def _value_layout(plan: KernelPlan, value_id: str) -> TensorBufferLayout | None:
     value = plan.graph.values[value_id]
     if value.shape is None or value.strides is None or value.dtype is None:
         if value.users:
             raise UnsupportedCodegen(f"table launch needs a static layout for {value_id}")
         # Unused non-tensor inputs such as flags keep an empty slot.
         return None
-    return CuTeLayout(value.dtype, value.shape, value.strides, DTYPE_BYTES[value.dtype])
+    return TensorBufferLayout(value.dtype, value.shape, value.strides, DTYPE_BYTES[value.dtype])
 
 
 def _layout_key(layout: Any) -> tuple[Any, ...]:

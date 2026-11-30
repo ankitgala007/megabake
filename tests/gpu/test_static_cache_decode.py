@@ -170,7 +170,7 @@ def test_static_cache_decode_absorbs_scatters_and_rope(shape, attention, ragged)
     # cache is long enough to stage (head_dim 64: a stage is 64 rows of 128 B).
     lent = re.search(rf"^{ATTENTION_STAGING_SYMBOL} = (\d+)$", source, re.MULTILINE)
     stages = int(lent.group(1)) // (DECODE_STAGED_KEYS * 64 * 2) if lent else 0
-    assert (stages >= DECODE_STAGED_MIN and "cp_async_shared(" in source) == (shape == "staged")
+    assert (stages >= DECODE_STAGED_MIN and "cp_async_16(" in source) == (shape == "staged")
 
 
 # Measured on an H200: logits within 0.02 of eager Hugging Face and written

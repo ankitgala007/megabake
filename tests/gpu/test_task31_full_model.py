@@ -29,8 +29,11 @@ def _assert_tuned_projections(compiled, layers: int = 30, decode_gemvs: int = 0)
     # (sm90.gemv, on by default) for each projection whose 64-row tiles would
     # fill at most half the SMs.
     assert compiled.generated.launch.launch_policy == "megabake_cooperative_table"
+    from megabake.bodies.cuda.contraction import is_warp_row_body
+
     providers = [phase.body.provider for phase in compiled.plan.phases]
-    assert providers.count("gemv") == decode_gemvs
+    warp_rows = sum(is_warp_row_body(phase.body) for phase in compiled.plan.phases)
+    assert warp_rows == decode_gemvs
     assert providers.count("g0_range") + decode_gemvs == 6 * layers + 1
     assert not any(phase.body.name == "generic_contraction" for phase in compiled.plan.phases)
     assert compiled.plan.launch.grid_size == compiled.resources.max_cooperative_workers
@@ -196,7 +199,9 @@ def test_task31_compiles_complete_stateful_smollm_decode(tmp_path):
     compiled = backend.megabake_last_compiled
     verify_plan(compiled.plan)
     assert sum(b.kind == "state" for b in compiled.plan.storage.bindings) == 60
-    _assert_tuned_projections(compiled, decode_gemvs=5 * 30)
+    # Q/K/V/O/down and the paired gate.up run as warp-row contractions
+    # (bodies/cuda/contraction.py); the 49,152-wide vocabulary stays on WGMMA.
+    _assert_tuned_projections(compiled, decode_gemvs=6 * 30)
     assert compiled.resources.workspace_bytes == compiled.plan.storage.workspace_bytes
     trace = backend.megabake_last_trace[-1]
     assert trace.workload_kernel_launches == 1

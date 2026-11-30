@@ -14,7 +14,7 @@ from .ops import Attention
 from .plan import (
     BodySelectionPlan,
     ConversionBody,
-    CuTeLayout,
+    TensorBufferLayout,
     InvalidTileMap,
     LogicalTile,
     RejectionRecord,
@@ -310,6 +310,7 @@ def _enumerate_body_selections(
             )
             for selected in selected_bodies
         ]
+        selected_bodies = _live_bodies(graph, selected_bodies, producer_regions_by_value)
         selected_bodies = _topological_sort_bodies(selected_bodies)
         conversions = _insert_layout_conversions(tuple(selected_bodies))
         selections.append(
@@ -362,6 +363,61 @@ def _selected_body(region: Region, program: TensorProgram, body: BodyConfig) -> 
         participants=body.participants,
         resources=_resource_requirements(body),
     )
+
+
+def _has_side_effects(graph: ComputeGraph, selected: SelectedBody) -> bool:
+    """Whether ``selected`` writes anything besides its own fresh output: a
+    graph input in place (an in-place copy, an absorbed scatter) or storage
+    an op of it may mutate."""
+    program = selected.program
+    if not program.store.owns_storage or program.absorbed_scatters:
+        return True
+    return any(
+        graph.ops[operation_id].effects.get(flag)
+        for operation_id in selected.source_op_ids
+        if operation_id in graph.ops
+        for flag in ("mutates_inputs", "may_mutate_inputs", "unknown")
+    )
+
+
+def _live_bodies(
+    graph: ComputeGraph,
+    bodies: Sequence[SelectedBody],
+    producer_regions_by_value: dict[str, str],
+) -> list[SelectedBody]:
+    """``bodies`` less the pure ones nothing live reads.
+
+    Backward liveness from the roots: bodies that produce a graph output
+    (directly, or the storage a returned view or alias lives in) and bodies
+    with side effects. A pure body none of whose outputs a live body reads
+    (Hugging Face's 4-D causal mask, built for a StaticCache attention that
+    masks by its valid length itself) would only cost its phase."""
+    by_region = {body.region_id: body for body in bodies}
+    live: set[str] = set()
+    pending: list[str] = []
+
+    def mark(region_id: str | None) -> None:
+        if region_id is not None and region_id in by_region and region_id not in live:
+            live.add(region_id)
+            pending.append(region_id)
+
+    for value_id in graph.outputs:
+        mark(producer_regions_by_value.get(value_id))
+        value = graph.values.get(value_id)
+        if value is not None:
+            relation = value.storage_relation
+            mark(producer_regions_by_value.get(relation.storage_id))
+            for alias in relation.aliases:
+                mark(producer_regions_by_value.get(alias))
+    for body in bodies:
+        if _has_side_effects(graph, body):
+            mark(body.region_id)
+    while pending:
+        for dependency in by_region[pending.pop()].dependencies:
+            mark(dependency)
+    if len(live) == len(bodies) or not live:
+        return list(bodies)
+    return [body for body in bodies if body.region_id in live]
 
 
 def _topological_sort_bodies(
@@ -432,9 +488,12 @@ def _contraction_body_order(
     mode_priority = 0 if (policy.mode == "decode") == small_m else 1
     small_tile = config.tiles.cta_shape[-1] <= 64
     return (
-        # The GEMV provider offers itself only for decode GEMMs whose 64-row
-        # tensor-core tiles leave SMs idle (bodies/cuda/sm90/gemv.py).
-        0 if config.provider == "gemv" else 1,
+        # Warp-row contractions offer themselves only for decode GEMMs whose
+        # 64-row tensor-core tiles leave SMs idle (bodies/cuda/contraction.py,
+        # then the legacy bodies/cuda/sm90/gemv.py).
+        0 if config.provider == "contraction" and config.tiles.mma_family is None
+        else 1 if config.provider == "gemv"
+        else 2,
         0 if config.evidence.measured else 1,
         0 if config.tiles.mma_family else 1,
         0 if small_tile == small_m else 1,
@@ -505,13 +564,13 @@ def _resource_requirements(config: BodyConfig) -> ResourceRequirements:
 def _insert_layout_conversions(
     selections: Sequence[SelectedBody],
 ) -> tuple[ConversionBody, ...]:
-    output_layouts: dict[str, tuple[str, CuTeLayout]] = {}
+    output_layouts: dict[str, tuple[str, TensorBufferLayout]] = {}
     for selected in selections:
         value_id = selected.program.store.value_id
         contract = selected.body.layouts.outputs.get(value_id)
         if contract is None:
             raise InvalidTileMap(f"{selected.region_id} has no output layout for {value_id}")
-        output_layouts[value_id] = (selected.region_id, CuTeLayout.from_contract(contract))
+        output_layouts[value_id] = (selected.region_id, TensorBufferLayout.from_contract(contract))
 
     conversions: list[ConversionBody] = []
     for selected in selections:
@@ -523,7 +582,7 @@ def _insert_layout_conversions(
             if produced is None:
                 continue
             source_region_id, source_layout = produced
-            target_layout = CuTeLayout.from_contract(contract)
+            target_layout = TensorBufferLayout.from_contract(contract)
             if not source_layout.needs_conversion_to(target_layout):
                 continue
             conversions.append(
@@ -549,7 +608,7 @@ def _make_tile_map(
     output_contract = body.layouts.outputs.get(program.store.value_id)
     if output_contract is None:
         raise InvalidTileMap(f"{selected.region_id} has no output layout")
-    output_layout = CuTeLayout.from_contract(output_contract)
+    output_layout = TensorBufferLayout.from_contract(output_contract)
     output_domains = tuple(
         domain for domain in program.iteration_domains if domain.axis not in program.reduction_axes
     )
@@ -557,7 +616,7 @@ def _make_tile_map(
     if program.store.axes is None and tuple(output_contract.axes) != output_axes:
         raise InvalidTileMap(f"{selected.region_id} output axes do not match its domains")
 
-    input_layouts: list[tuple[str, CuTeLayout]] = []
+    input_layouts: list[tuple[str, TensorBufferLayout]] = []
     for load in program.loads:
         contract = body.layouts.inputs.get(load.value_id)
         if contract is None:
@@ -580,7 +639,7 @@ def _make_tile_map(
         base_layout = (
             conversion.target_layout
             if conversion is not None
-            else CuTeLayout.from_contract(contract)
+            else TensorBufferLayout.from_contract(contract)
         )
         if tuple(contract.axes) == tuple(load.axes):
             layout = base_layout
@@ -589,7 +648,7 @@ def _make_tile_map(
             shape = load.source_shape or tuple(
                 1 if isinstance(axis, int) else domain_sizes[axis] for axis in load.axes
             )
-            layout = CuTeLayout(
+            layout = TensorBufferLayout(
                 load.dtype,
                 shape,
                 base_layout.strides,
@@ -599,7 +658,7 @@ def _make_tile_map(
 
     grid = TileGrid(program.store.shape, _output_tile_shape(program, body))
     logical_output_layout = (
-        CuTeLayout(
+        TensorBufferLayout(
             program.store.dtype,
             program.store.shape,
             _contiguous_strides(program.store.shape),
@@ -694,7 +753,7 @@ def _row_major_tile_shape(shape: Sequence[int], element_limit: int) -> tuple[int
 
 def _input_tile(
     load: Any,
-    layout: CuTeLayout,
+    layout: TensorBufferLayout,
     output_origin: tuple[int, ...],
     output_tile_shape: tuple[int, ...],
     output_axes: tuple[str, ...],
@@ -763,7 +822,7 @@ def _affine_bounds(axis: AxisAffine, ranges: dict[str, tuple[int, int]]) -> tupl
 def _logical_tile(
     value_id: str,
     axes: tuple[str | int, ...],
-    layout: CuTeLayout,
+    layout: TensorBufferLayout,
     origin: tuple[int, ...],
     tile_shape: tuple[int, ...],
 ) -> LogicalTile:
@@ -776,7 +835,7 @@ def _logical_tile(
     return LogicalTile(value_id, axes, layout, origin, clipped_shape)
 
 
-def _conversion_cost(layout: CuTeLayout) -> int:
+def _conversion_cost(layout: TensorBufferLayout) -> int:
     return 2 * prod(layout.shape) * DTYPE_BYTES.get(layout.dtype, 0)
 
 

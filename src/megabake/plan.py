@@ -30,7 +30,11 @@ class InvalidTileMap(ValueError):
 
 
 @dataclass(frozen=True)
-class CuTeSwizzle:
+class AddressSwizzle:
+    """An XOR swizzle of element offsets: bits ``[shift, shift + log2 mask)``
+    of an offset flip by the bits ``shift`` above them. DSL-neutral: a CuTe
+    ``Swizzle``, a Triton or hand-written body can realize it alike."""
+
     mask: int
     shift: int
 
@@ -39,29 +43,33 @@ class CuTeSwizzle:
 
 
 @dataclass(frozen=True)
-class CuTeLayout:
+class TensorBufferLayout:
+    """A buffer's dtype, row-major shape, element strides, alignment and
+    optional address swizzle, independent of the DSL a body is written in
+    (``cute_shape``/``cute_stride`` give CuTe's column-major order)."""
+
     dtype: str
     shape: tuple[int, ...]
     strides: tuple[int, ...]
     alignment_bytes: int
-    swizzle: CuTeSwizzle | None = None
+    swizzle: AddressSwizzle | None = None
 
     def __post_init__(self) -> None:
         if len(self.shape) != len(self.strides):
-            raise InvalidTileMap("CuTe shape and stride ranks differ")
+            raise InvalidTileMap("layout shape and stride ranks differ")
         if any(dimension <= 0 for dimension in self.shape):
-            raise InvalidTileMap("CuTe layout dimensions must be positive")
+            raise InvalidTileMap("layout dimensions must be positive")
         if self.alignment_bytes <= 0 or self.alignment_bytes & (self.alignment_bytes - 1):
-            raise InvalidTileMap("CuTe layout alignment must be a power of two")
+            raise InvalidTileMap("layout alignment must be a power of two")
         if self.swizzle is not None and (
             self.swizzle.mask <= 0
             or self.swizzle.mask & (self.swizzle.mask - 1)
             or self.swizzle.shift < 0
         ):
-            raise InvalidTileMap("CuTe XOR swizzle is invalid")
+            raise InvalidTileMap("XOR address swizzle is invalid")
 
     @classmethod
-    def from_contract(cls, layout: TensorLayout) -> CuTeLayout:
+    def from_contract(cls, layout: TensorLayout) -> TensorBufferLayout:
         shape = layout.shape or (1,) * len(layout.axes)
         if len(shape) != len(layout.axes) or len(shape) != len(layout.strides):
             raise InvalidTileMap(f"layout {layout.dtype} has mismatched axes, shape, and strides")
@@ -77,21 +85,21 @@ class CuTeLayout:
 
     def offset(self, coordinates: Sequence[int]) -> int:
         if len(coordinates) != len(self.shape):
-            raise InvalidTileMap("coordinates do not match the CuTe layout rank")
+            raise InvalidTileMap("coordinates do not match the layout rank")
         for coordinate, size in zip(coordinates, self.shape, strict=True):
             if not 0 <= coordinate < size:
-                raise InvalidTileMap("coordinates are outside the CuTe layout")
+                raise InvalidTileMap("coordinates are outside the layout")
         offset = sum(
             coordinate * stride
             for coordinate, stride in zip(coordinates, self.strides, strict=True)
         )
         return self.swizzle.apply(offset) if self.swizzle is not None else offset
 
-    def same_dense_memory(self, other: CuTeLayout) -> bool:
+    def same_dense_memory(self, other: TensorBufferLayout) -> bool:
         """Whether both layouts are row-major and dense over the same number
         of elements, so one is a reshape of the other in memory."""
 
-        def dense(layout: CuTeLayout) -> bool:
+        def dense(layout: TensorBufferLayout) -> bool:
             stride = 1
             for size, actual in zip(reversed(layout.shape), reversed(layout.strides)):
                 if size != 1 and actual != stride:
@@ -106,7 +114,7 @@ class CuTeLayout:
             and dense(other)
         )
 
-    def needs_conversion_to(self, other: CuTeLayout) -> bool:
+    def needs_conversion_to(self, other: TensorBufferLayout) -> bool:
         if self.shape != other.shape and self.same_dense_memory(other):
             # A GEMM with a fused epilogue stores its consumer's result as
             # the 2-D GEMM output; consumers read the same memory reshaped.
@@ -123,11 +131,16 @@ class CuTeLayout:
         return (normalize(self), self.swizzle) != (normalize(other), other.swizzle)
 
 
+# The names before the core became DSL-neutral (external tests import them).
+CuTeLayout = TensorBufferLayout
+CuTeSwizzle = AddressSwizzle
+
+
 @dataclass(frozen=True)
 class LogicalTile:
     value_id: str
     axes: tuple[AxisExpression, ...]
-    layout: CuTeLayout
+    layout: TensorBufferLayout
     origin: tuple[int, ...]
     shape: tuple[int, ...]
 
@@ -208,8 +221,8 @@ class ConversionBody:
     value_id: str
     source_region_id: str
     target_region_id: str
-    source_layout: CuTeLayout
-    target_layout: CuTeLayout
+    source_layout: TensorBufferLayout
+    target_layout: TensorBufferLayout
     cost_bytes: int
     dependencies: tuple[str, ...]
 
@@ -265,8 +278,8 @@ class TileMap:
     participants: ParticipantContract
     resources: ResourceRequirements
     output_grid: TileGrid
-    output_layout: CuTeLayout
-    input_layouts: tuple[tuple[str, CuTeLayout], ...]
+    output_layout: TensorBufferLayout
+    input_layouts: tuple[tuple[str, TensorBufferLayout], ...]
     accesses: tuple[TileAccess, ...]
     conversion_bodies: tuple[ConversionBody, ...] = ()
 

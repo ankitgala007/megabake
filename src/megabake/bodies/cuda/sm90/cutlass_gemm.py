@@ -184,29 +184,22 @@ def _without_mbarrier_init():
         MbarrierArray.mbarrier_init = initialize
 
 
-@dsl_user_op
-def store_bf16_if(address, value, predicate, *, loc=None, ip=None):
+@cute.jit
+def store_bf16_if(address: cutlass.Int64, value, predicate):
     """MegaBake: store the BF16 ``value`` at global ``address`` when
-    ``predicate`` holds, as one predicated instruction rather than a branch.
-    Divergent branches around the direct-store epilogue can make ptxas
-    serialize every wgmma of the kernel (C7519)."""
-    bits = llvm.bitcast(
-        ir.IntegerType.get_signless(16), value.ir_value(loc=loc, ip=ip), loc=loc, ip=ip
+    ``predicate`` holds: a CuTe copy predicated per element, which ptxas
+    if-converts into one predicated store (no divergent branch around the
+    direct-store epilogue; such branches can make ptxas serialize every
+    wgmma of the kernel, C7519)."""
+    destination = cute.make_tensor(
+        cute.make_ptr(cutlass.BFloat16, address, cute.AddressSpace.gmem, assumed_align=2),
+        cute.make_layout(1),
     )
-    llvm.inline_asm(
-        res=None,
-        operands_=[
-            cutlass.Int64(address).ir_value(loc=loc, ip=ip),
-            bits,
-            cutlass.Int32(predicate).ir_value(loc=loc, ip=ip),
-        ],
-        asm_string="{ .reg .pred p; setp.ne.b32 p, $2, 0; @p st.global.b16 [$0], $1; }",
-        constraints="l,h,r",
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
+    source = cute.make_rmem_tensor(cute.make_layout(1), cutlass.BFloat16)
+    source[0] = value
+    guard = cute.make_rmem_tensor(cute.make_layout(1), cutlass.Boolean)
+    guard[0] = predicate != 0
+    cute.copy(cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), cutlass.BFloat16), source, destination, pred=guard)
 
 
 # Helpers to parse args

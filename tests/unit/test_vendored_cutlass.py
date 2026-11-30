@@ -24,24 +24,34 @@ def test_cutlass_upstream_copy_is_unmodified():
     assert result.returncode == 0, result.stderr or result.stdout
 
 
-def test_sm100_persistent_fork_preserves_upstream_kernel():
+def test_sm100_persistent_gemm_subclasses_the_unmodified_upstream_kernel():
+    """The SM100 GEMM is no fork: it imports the checksum-pinned upstream
+    module and only adds the table-phase entry point."""
     directory = ROOT / "src" / "megabake" / "bodies" / "cuda" / "sm100"
-    original = (directory / "cutlass_upstream" / "dense_gemm_persistent.py").read_text()
-    fork = (directory / "cutlass_gemm.py").read_text()
+    module = ast.parse((directory / "cutlass_gemm.py").read_text())
+    classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
+    kernel = classes["PersistentDenseGemmKernel"]
+    assert [ast.unparse(base) for base in kernel.bases] == ["upstream.PersistentDenseGemmKernel"]
+    assert [node.name for node in kernel.body if isinstance(node, ast.FunctionDef)] == ["table_kernel"]
+    imports = [
+        node for node in module.body
+        if isinstance(node, ast.ImportFrom) and node.module == "cutlass_upstream" and node.level == 1
+    ]
+    assert imports and imports[0].names[0].name == "dense_gemm_persistent"
 
-    def method(source, name):
-        module = ast.parse(source)
-        cls = next(
-            node
-            for node in module.body
-            if isinstance(node, ast.ClassDef) and node.name == "PersistentDenseGemmKernel"
-        )
-        return next(
-            node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == name
-        )
 
-    assert ast.dump(method(original, "kernel")) == ast.dump(method(fork, "kernel"))
-    assert method(fork, "table_kernel")
+# Exact SHA-256 of every unmodified upstream file the GEMM bodies build on.
+UPSTREAM_SHA256 = {
+    "sm90/cutlass_upstream/dense_gemm_persistent.py": "65088a1fd7655ed46ad54fecd08e1461a334fb38f1b2d1da7cf252e465afc130",
+    "sm100/cutlass_upstream/dense_gemm_persistent.py": "cd53bf21550498b238367473300f3363347b5557a3834d9321b2300c02e2e99d",
+    "sm100/cutlass_upstream/fp16_gemm_0.py": "8f7a6c9572efbe65eb5b9d0321fd1aad0b5f8a6ee2aa138c15c8f71d397b4a07",
+}
+
+
+@pytest.mark.parametrize("relative", sorted(UPSTREAM_SHA256))
+def test_upstream_sources_match_their_pinned_checksums(relative):
+    path = ROOT / "src" / "megabake" / "bodies" / "cuda" / relative
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == UPSTREAM_SHA256[relative]
 
 
 def test_hopper_hash_check_validates_every_record(monkeypatch, tmp_path):

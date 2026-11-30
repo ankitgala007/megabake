@@ -1,0 +1,60 @@
+# NVIDIA L40S (sm89). Ada's mechanism family: Ampere's cp.async and warp-level
+# mma.sync tensor cores (FP8 too), GDDR6 instead of HBM (the "hbm" level is
+# the device memory), no TMA or WGMMA. Spec numbers only; body rates are
+# assumptions until tools/calibrate.py has run on an L40S.
+name: NVIDIA L40S
+family: ada
+levels:
+  - name: hbm
+    capacity_bytes: 48.0e+9
+  - name: l2
+    capacity_bytes: 96.0e+6
+    managed: hardware
+  - name: sm
+    fanout: 142
+    capacity_bytes: 101376       # shared memory one CTA can take (99 KiB)
+    engines:
+      "tensor:bfloat16": 2.56e+12  # 362 TFLOP/s dense / 142 SMs
+      "tensor:float16": 2.56e+12
+      "tensor:float8_e4m3fn": 5.12e+12
+edges:
+  - source: hbm
+    target: sm
+    # 864 GB/s GDDR6.
+    read_bytes_per_s: {peak: 0.78e+12, per_child: 20.0e+9}
+    write_bytes_per_s: {peak: 0.78e+12, per_child: 20.0e+9}
+    mechanisms:
+      cp_async:
+        latency_s: 1.0e-6
+        occupies_compute: true
+      thread_load:
+        latency_s: 0.2e-6
+        bytes_per_s: 6.0e+9
+    contention: {0.0: 1.0, 1.0: 1.5}
+  - source: l2
+    target: sm
+    read_bytes_per_s: {142: 3.0e+12}
+sync:
+  grid_barrier_s: {1: 0.5e-6, 142: 0.8e-6}
+  counter_round_trip_s: 1.0e-6
+  interval_skew_s: 0.15e-6
+bodies:
+  gemm: {start_s: 1.6e-6, staged_start_s: 1.6e-6, tile_s: 0.6e-6, split_exchange_s: 1.6e-6}
+  attention_decode:
+    item_fixed_s: 1.3e-6
+    item_min_work_s: 2.0e-6
+    exchange_s: 2.4e-6
+    merge_head_s: 2.0e-8
+    merge_dim_s: 5.0e-10
+    key_s_64: 18.0e-9
+    key_s_128: 38.0e-9
+    key_s_256: 180.0e-9
+    head_key_s: 2.0e-9
+    pass_s: 1.5e-6
+  generic: {start_s: 0.35e-6, round_s: 1.1e-6}
+provenance:
+  levels: spec
+  edges: spec peak, assumed per-SM rate
+  sync: assumed
+  engines: spec
+  bodies: assumed from Hopper

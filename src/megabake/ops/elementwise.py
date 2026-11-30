@@ -76,7 +76,10 @@ def _chain_candidate(
 
     operation_ids = {operation.id for operation in operations}
     rejections: list[str] = []
-    if any(has_illegal_effects(operation) for operation in operations):
+    inplace_tail = _inplace_copy_tail(tail)
+    if any(has_illegal_effects(operation) for operation in operations[:-1]) or (
+        has_illegal_effects(tail) and not inplace_tail
+    ):
         rejections.append("source effects do not fit a vector-chain body")
     if any(
         operation.results[0] in graph.outputs
@@ -90,6 +93,10 @@ def _chain_candidate(
         rejections.append("source ownership or broadcast contract changes")
 
     fused_program = compose_scalar_chain(operations, graph)
+    if inplace_tail and fused_program is not None and not _reads_destination_in_place(
+        fused_program, graph
+    ):
+        rejections.append("the chain reads its in-place destination through another index map")
     external_inputs = (
         tuple(load.value_id for load in fused_program.loads)
         if fused_program is not None
@@ -106,6 +113,40 @@ def _chain_candidate(
         cost_bytes=saved_bytes,
         rejections=tuple(rejections),
     )
+
+
+def _inplace_copy_tail(tail: Op) -> bool:
+    """An in-place state write (``copy_(state, src)`` into a graph input,
+    lowered with ``owns_storage=False``) whose only effect is that write."""
+    program = tail.tensor_program
+    return (
+        isinstance(program, TensorProgram)
+        and program.family in {"elementwise", "copy"}
+        and not program.store.owns_storage
+        and bool(tail.effects.get("mutates_inputs"))
+        and not tail.effects.get("unknown")
+        and not program.absorbed_scatters
+    )
+
+
+def _reads_destination_in_place(program: TensorProgram, graph: ComputeGraph) -> bool:
+    """Whether every load of the storage ``program`` writes in place uses
+    the store's own index map, so each element is read before it is
+    overwritten and by the thread that overwrites it (StaticCache's
+    ``copy_(length, length + 1)``)."""
+    destination = graph.values[program.store.value_id].storage_relation.storage_id
+    output_axes = tuple(domain.axis for domain in program.iteration_domains)
+    if program.store.axes is not None and tuple(program.store.axes) != output_axes:
+        return False
+    for load in program.loads:
+        value = graph.values[load.value_id]
+        if destination not in {load.value_id, value.storage_relation.storage_id}:
+            continue
+        if not isinstance(load, IndexedLoad) or tuple(load.axes) != output_axes:
+            return False
+        if tuple(load.strides) != tuple(program.store.strides):
+            return False
+    return True
 
 
 def scalar_fusion_operations(

@@ -252,30 +252,35 @@ def test_task31_down_projection_counts_on_its_gate_up(monkeypatch):
     assert barriers(baseline) == barriers(plan) + 2
 
 
-@pytest.mark.parametrize(("paired", "gate_up"), [("1", "gemv"), ("0", "g0_range")])
+@pytest.mark.parametrize(
+    ("paired", "gate_up"),
+    [("1", "contraction"), ("0", "g0_range")],
+)
 def test_task31_gemv_projections_count_on_attention_and_gate_up(monkeypatch, paired, gate_up):
-    # With GEMV bodies, each layer's o projection waits on its attention's
+    # With warp-row bodies, each layer's o projection waits on its attention's
     # head counters and its down projection on its gate.up tile counters:
-    # a paired GEMV's (MEGABAKE_GEMV_PAIRED=1) or else the tensor-core GEMM's.
+    # a paired warp-row contraction's (paired on) or else the tensor-core GEMM's.
+    from megabake.bodies.cuda.contraction import is_warp_row_body
+
     monkeypatch.delenv("MEGABAKE_GEMV", raising=False)
     monkeypatch.setenv("MEGABAKE_GEMV_PAIRED", paired)
     monkeypatch.setenv("MEGABAKE_COUNTED_GEMV", "1")
     plan = _table_decode_plan(monkeypatch, "1")
     by_region = {phase.region_id: phase for phase in plan.phases}
-    counted = [phase for phase in plan.phases if phase.counted and phase.body.provider == "gemv"]
+    counted = [phase for phase in plan.phases if phase.counted and is_warp_row_body(phase.body)]
     producers = sorted(by_region[phase.counted[0]].body.provider for phase in counted)
     assert producers == sorted(["attention", "attention", gate_up, gate_up])
-    if gate_up == "gemv":
+    if gate_up == "contraction":
         assert all(
             "_paired" in by_region[phase.counted[0]].body.name
             for phase in counted
-            if by_region[phase.counted[0]].body.provider == "gemv"
+            if by_region[phase.counted[0]].body.provider == "contraction"
         )
     for phase in counted:
         assert plan.phases[phase.index - 1].barrier is None
     monkeypatch.setenv("MEGABAKE_COUNTED_GEMV", "0")
     baseline = _table_decode_plan(monkeypatch, "1")
-    assert not any(phase.counted and phase.body.provider == "gemv" for phase in baseline.phases)
+    assert not any(phase.counted and is_warp_row_body(phase.body) for phase in baseline.phases)
     barriers = lambda p: sum(phase.barrier is not None for phase in p.phases)  # noqa: E731
     assert barriers(baseline) == barriers(plan) + 4
 

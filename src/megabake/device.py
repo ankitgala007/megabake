@@ -367,6 +367,9 @@ def spec_names() -> tuple[str, ...]:
 
 # Spec file of each CUDA compute capability's mechanism family.
 _SPEC_BY_ARCHITECTURE = {
+    "sm80": "a100",
+    "sm86": "a100",
+    "sm89": "l40s",
     "sm90": "h100",
     "sm90a": "h100",
     "sm100": "b200",
