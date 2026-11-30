@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections import Counter
+from functools import partial
 
 import pytest
 import torch
 
-from megabake import make_backend
+from megabake import compiler, make_backend
 from tests.fixtures import CompleteMLP
 
 pytestmark = pytest.mark.skipif(
@@ -44,7 +45,13 @@ class NormRoPEMLP(torch.nn.Module):
         return rotated, gate, activated, fused
 
 
-def _compile_and_compare(model, tmp_path, inputs):
+def _compile_and_compare(model, tmp_path, inputs, monkeypatch):
+    # These tests check which bodies match, so compile only the planner's first
+    # plan: the measured search may pick another, equally exact plan when launch
+    # timings are within noise of each other.
+    monkeypatch.setattr(
+        compiler, "compile_post_grad", partial(compiler.compile_post_grad, search_budget=1)
+    )
     backend = make_backend(
         compile_kernel=True,
         cache=False,
@@ -58,14 +65,16 @@ def _compile_and_compare(model, tmp_path, inputs):
     return backend, actual, expected
 
 
-def test_task24_compiles_exact_rms_norm_with_residual(tmp_path):
+def test_task24_compiles_exact_rms_norm_with_residual(tmp_path, monkeypatch):
     torch.manual_seed(24)
     model = RMSNorm().eval()
     source = torch.randn(4, 7, device="cuda", dtype=torch.bfloat16)
     weight = torch.randn(7, device="cuda", dtype=torch.bfloat16)
     residual = torch.randn(4, 7, device="cuda", dtype=torch.bfloat16)
 
-    backend, actual, expected = _compile_and_compare(model, tmp_path, (source, weight, residual))
+    backend, actual, expected = _compile_and_compare(
+        model, tmp_path, (source, weight, residual), monkeypatch
+    )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     selections = backend.megabake_last_compiled.plan.selection.selections
@@ -75,14 +84,16 @@ def test_task24_compiles_exact_rms_norm_with_residual(tmp_path):
     assert backend.megabake_contexts[-1].requirements["execution"] == "megakernel"
 
 
-def test_task24_compiles_exact_rope_with_supported_stride(tmp_path):
+def test_task24_compiles_exact_rope_with_supported_stride(tmp_path, monkeypatch):
     torch.manual_seed(24)
     model = RoPE().eval()
     source = torch.randn(6, 4, device="cuda", dtype=torch.bfloat16).t()
     cosine = torch.randn(4, 6, device="cuda", dtype=torch.bfloat16)
     sine = torch.randn(4, 6, device="cuda", dtype=torch.bfloat16)
 
-    backend, actual, expected = _compile_and_compare(model, tmp_path, (source, cosine, sine))
+    backend, actual, expected = _compile_and_compare(
+        model, tmp_path, (source, cosine, sine), monkeypatch
+    )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     selections = backend.megabake_last_compiled.plan.selection.selections
@@ -92,7 +103,7 @@ def test_task24_compiles_exact_rope_with_supported_stride(tmp_path):
     assert backend.megabake_contexts[-1].requirements["execution"] == "megakernel"
 
 
-def test_task24_composes_norm_rope_and_mlp_with_resource_checks(tmp_path):
+def test_task24_composes_norm_rope_and_mlp_with_resource_checks(tmp_path, monkeypatch):
     torch.manual_seed(24)
     model = NormRoPEMLP().eval()
     source = torch.randn(4, 576, device="cuda", dtype=torch.bfloat16) / 24
@@ -101,7 +112,7 @@ def test_task24_composes_norm_rope_and_mlp_with_resource_checks(tmp_path):
     sine = torch.randn(4, 576, device="cuda", dtype=torch.bfloat16)
 
     backend, actual, expected = _compile_and_compare(
-        model, tmp_path, (source, residual, cosine, sine)
+        model, tmp_path, (source, residual, cosine, sine), monkeypatch
     )
     torch.testing.assert_close(actual[0], expected[0], rtol=0, atol=0)
     assert all(
