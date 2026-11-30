@@ -24,6 +24,7 @@ from megabake.ops import (
     ScalarChain,
     ViewPlusGemm,
 )
+from megabake.ops.elementwise import MAX_SCALAR_CHAIN_OPS
 
 
 def _context(graph: torch.fx.GraphModule, *values: torch.Tensor) -> SimpleNamespace:
@@ -124,6 +125,23 @@ def test_form_regions_builds_executable_scalar_dag_candidate():
     assert candidate.executable
     assert candidate.tensor_program is not None
     assert candidate.tensor_program.loads[0].value_id == "value:arg0_1"
+
+
+def test_form_regions_splits_scalar_chains_longer_than_the_cap():
+    # A fused chain is one expression as deep as the chain; past ~1,000 ops its
+    # recursive walks hit Python's recursion limit, so chains split at the cap.
+    class Model(torch.nn.Module):
+        def forward(self, value):
+            for _ in range(MAX_SCALAR_CHAIN_OPS):
+                value = torch.relu(value) * 2
+            return value
+
+    value = torch.randn(2, 3)
+    graph = form_regions(_import(Model(), value))
+
+    candidates = [c for region in graph.regions for c in region.fusion_candidates]
+    assert any(len(c.source_op_ids) == MAX_SCALAR_CHAIN_OPS for c in candidates)
+    assert all(len(c.source_op_ids) <= MAX_SCALAR_CHAIN_OPS for c in candidates)
 
 
 def test_form_regions_rejects_vector_chain_when_intermediate_is_external():

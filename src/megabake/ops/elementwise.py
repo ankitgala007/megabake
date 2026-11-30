@@ -149,6 +149,13 @@ def _reads_destination_in_place(program: TensorProgram, graph: ComputeGraph) -> 
     return True
 
 
+# A fused chain becomes one scalar expression as deep as the chain, and the
+# walks over it (matching, lowering, codegen) recurse once per level, so a
+# longer chain splits into several regions to stay below Python's recursion
+# limit. Arbitrary; model chains (norms, RoPE, activations) are far shorter.
+MAX_SCALAR_CHAIN_OPS = 128
+
+
 def scalar_fusion_operations(
     tail: Op, graph: ComputeGraph, excluded: frozenset[str] = frozenset()
 ) -> tuple[Op, ...]:
@@ -164,7 +171,7 @@ def scalar_fusion_operations(
     external-use checks as a whole, so nothing around it fused."""
     members: set[str] = {tail.id}
     changed = True
-    while changed:
+    while changed and len(members) < MAX_SCALAR_CHAIN_OPS:
         changed = False
         for member_id in tuple(members):
             program = graph.ops[member_id].tensor_program
@@ -187,6 +194,10 @@ def scalar_fusion_operations(
                     continue
                 members.add(producer_id)
                 changed = True
+                if len(members) >= MAX_SCALAR_CHAIN_OPS:
+                    break
+            if len(members) >= MAX_SCALAR_CHAIN_OPS:
+                break
 
     operations: list[Op] = []
     visited: set[str] = set()
