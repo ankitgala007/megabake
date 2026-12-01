@@ -623,8 +623,17 @@ def _ring_possible(phases: list[ScheduledPhase]) -> bool:
     132 SMs, where the planner splits the narrow projections)."""
     import re
 
-    from .runtime import producer_warp_enabled, ring_split_enabled
+    from .runtime import producer_warp_enabled, ring_split_enabled, ring_token_rows
 
+    # The ring's pages hold B slots of 16-, 32- or 64-row token tiles only; a
+    # 128-row swapAB launch (prefill) keeps its GEMMs' grid barriers.
+    if any(
+        phase.body.provider == "g0_range"
+        and phase.body.name.startswith("g0_range_swapab_")
+        and phase.body.tiles.cta_shape[0] not in ring_token_rows()
+        for phase in phases
+    ):
+        return False
     if ring_split_enabled():
         return producer_warp_enabled()
     return producer_warp_enabled() and not any(

@@ -548,16 +548,34 @@ def run(
                     sem="acq_rel",
                     scope="gpu",
                 )
+                # The last split to arrive merges the row's partials.
+                scratch[block, {warps}] = cutlass.Int64(0)
                 if arrived == cutlass.Int32({splits - 1}):
-                    cute.arch.fence_acq_rel_gpu()
-                    first_slot = float_base + output_index * {splits * 2}
-                    row_best = cutlass.Int64({-(2**63)})
-                    for s in cutlass.range({splits}):
-                        lo = f32_to_bits(cute.arch.load(floats.iterator + first_slot + s * 2, cutlass.Float32, cop="cg")).to(cutlass.Int64) & cutlass.Int64(0xFFFFFFFF)
-                        hi = f32_to_bits(cute.arch.load(floats.iterator + first_slot + s * 2 + 1, cutlass.Float32, cop="cg")).to(cutlass.Int64)
-                        cand = (hi << 32) | lo
-                        if cand > row_best:
-                            row_best = cand
+                    scratch[block, {warps}] = cutlass.Int64(1)
+            cute.arch.sync_threads()
+            if scratch[block, {warps}] != cutlass.Int64(0):
+                # Every thread of the last CTA reads its share of the
+                # partials; warps, then the CTA, reduce them.
+                cute.arch.fence_acq_rel_gpu()
+                first_slot = float_base + output_index * {splits * 2}
+                row_best = cutlass.Int64({-(2**63)})
+                for s in cutlass.range(thread, {splits}, {threads}):
+                    lo = f32_to_bits(cute.arch.load(floats.iterator + first_slot + s * 2, cutlass.Float32, cop="cg")).to(cutlass.Int64) & cutlass.Int64(0xFFFFFFFF)
+                    hi = f32_to_bits(cute.arch.load(floats.iterator + first_slot + s * 2 + 1, cutlass.Float32, cop="cg")).to(cutlass.Int64)
+                    cand = (hi << 32) | lo
+                    if cand > row_best:
+                        row_best = cand
+                row_best = cute.arch.warp_reduction_max(row_best)
+                cute.arch.sync_threads()
+                if lane == 0:
+                    scratch[block, warp] = row_best
+                cute.arch.sync_threads()
+                if thread == 0:
+                    row_best = scratch[block, 0]
+                    for warp_index in cutlass.range_constexpr(1, {warps}):
+                        partial = scratch[block, warp_index]
+                        if partial > row_best:
+                            row_best = partial
                     output[{output_coordinates}] = (cutlass.Int64({mask}) - (row_best & cutlass.Int64({mask}))).to({output_type})
                     cute.arch.atomic_exch(
                         counters.iterator + counter_base + output_index,
@@ -572,7 +590,8 @@ def run(
             threads_per_cta=threads,
             reduction_tile=threads,
             tile_count=output_count * splits,
-            scratch_elements=warps,
+            # Each warp's best, then the CTA's merge flag.
+            scratch_elements=warps + 1,
             phase_floats=output_count * splits * 2,
             phase_counters=output_count,
         )

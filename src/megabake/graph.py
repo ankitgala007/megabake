@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 import operator
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -459,13 +461,20 @@ def _is_inplace_index_put(node: torch.fx.Node) -> bool:
 
 def _decompose_var_mean(graph: torch.fx.GraphModule) -> None:
     """``var_mean(x, dims, correction=c, keepdim=True)`` (LayerNorm's
-    statistics) as ``mean(x)`` and ``mean((x - mean)**2) * n / (n - c)``,
-    ops the lowering has rules for; the tuple's ``getitem`` users read
-    them directly. Two passes over ``x`` (the mean, then the deviations), as
-    the exact two-pass variance computes it."""
+    statistics) as ops the lowering has rules for; the tuple's ``getitem``
+    users read them directly.
+
+    One pass (default): ``mean(x)`` and ``mean(x * x)`` both read ``x``
+    alone, so they run side by side in one barrier interval, and the
+    variance is ``max(mean(x * x) - mean(x) ** 2, 0) * n / (n - c)`` in FP32
+    (LayerNorm statistics are FP32 for 16-bit inputs). That drops a grid
+    barrier and a pass over ``x`` per norm. MEGABAKE_LAYERNORM_TWO_PASS=1
+    keeps the exact two-pass form, ``mean((x - mean) ** 2)``, which needs
+    the mean first."""
     import operator
 
     target = torch.ops.aten.var_mean.correction
+    two_pass = os.environ.get("MEGABAKE_LAYERNORM_TWO_PASS") == "1"
     rewritten = False
     for node in list(graph.graph.nodes):
         if node.op != "call_function" or node.target is not target:
@@ -490,12 +499,24 @@ def _decompose_var_mean(graph: torch.fx.GraphModule) -> None:
         with graph.graph.inserting_before(node):
             mean = graph.graph.call_function(torch.ops.aten.mean.dim, (source, dims, True))
             mean.meta["val"] = mean_meta
-            deviation = graph.graph.call_function(torch.ops.aten.sub.Tensor, (source, mean))
-            deviation.meta["val"] = source_meta
-            square = graph.graph.call_function(torch.ops.aten.mul.Tensor, (deviation, deviation))
-            square.meta["val"] = source_meta
-            variance = graph.graph.call_function(torch.ops.aten.mean.dim, (square, dims, True))
-            variance.meta["val"] = variance_meta
+            if two_pass:
+                deviation = graph.graph.call_function(torch.ops.aten.sub.Tensor, (source, mean))
+                deviation.meta["val"] = source_meta
+                square = graph.graph.call_function(torch.ops.aten.mul.Tensor, (deviation, deviation))
+                square.meta["val"] = source_meta
+                variance = graph.graph.call_function(torch.ops.aten.mean.dim, (square, dims, True))
+                variance.meta["val"] = variance_meta
+            else:
+                square = graph.graph.call_function(torch.ops.aten.mul.Tensor, (source, source))
+                square.meta["val"] = source_meta
+                second = graph.graph.call_function(torch.ops.aten.mean.dim, (square, dims, True))
+                second.meta["val"] = variance_meta
+                mean_square = graph.graph.call_function(torch.ops.aten.mul.Tensor, (mean, mean))
+                mean_square.meta["val"] = mean_meta
+                difference = graph.graph.call_function(torch.ops.aten.sub.Tensor, (second, mean_square))
+                difference.meta["val"] = variance_meta
+                variance = graph.graph.call_function(torch.ops.aten.clamp_min.default, (difference, 0.0))
+                variance.meta["val"] = variance_meta
             if correction:
                 variance = graph.graph.call_function(
                     torch.ops.aten.mul.Tensor, (variance, count / (count - correction))

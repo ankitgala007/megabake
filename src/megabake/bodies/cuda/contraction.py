@@ -142,10 +142,13 @@ def warp_row_stages(
     reduction: int, rows: int, ways: int, threads: int = WARP_ROW_THREADS, vectors: int = WARP_ROW_VECTORS
 ) -> int:
     """Stages of the ring: up to WARP_ROW_MAX_STAGES while there are steps to
-    fill them and the ring fits its shared-memory bound."""
+    fill them and the body (ring and staged activation) fits its
+    shared-memory bound. Counting the activation keeps a wide-K body (Qwen3-
+    4B's 9,728-wide down projection: 20 KiB of activation) next to a table
+    GEMM's staging within the SM's shared memory."""
     steps = -(-reduction // (256 * vectors))
     stages = max(WARP_ROW_MIN_STAGES, min(WARP_ROW_MAX_STAGES, steps))
-    while stages > 1 and _ring_bytes(threads, stages, rows, ways, vectors) > WARP_ROW_MAX_SHARED_BYTES:
+    while stages > 1 and _body_bytes(threads, stages, rows, ways, vectors, reduction) > WARP_ROW_MAX_SHARED_BYTES:
         stages -= 1
     return stages
 
@@ -158,7 +161,9 @@ def _ring_bytes(threads: int, stages: int, rows_per_warp: int, ways: int, vector
 # elements (each a whole number of K steps): one counted wait, copy and CTA
 # barrier per chunk, instead of a counter acquire and a dependent global load
 # of x on every warp's every K step (8192-K down projections: 16 steps).
-WARP_ROW_X_CHUNK = 2048
+# MEGABAKE_WARP_ROW_X_CHUNK overrides it for experiments (16384: one chunk
+# for every K up to 16,384, a single wait and barrier before the K loop).
+WARP_ROW_X_CHUNK = int(os.environ.get("MEGABAKE_WARP_ROW_X_CHUNK", "2048"))
 
 
 def _x_chunk(step_elements: int) -> int:
@@ -238,6 +243,46 @@ def warp_row_with_columns(
             size_bytes=_body_bytes(threads, stages, per_warp, ways, vectors, reduction),
         ),
         sync=replace(config.sync, publish_block_elements=columns),
+    )
+
+
+# A counted consumer (down after gate.up, o after attention) issues its ring
+# before its activation is ready, so the weights it holds in flight stream
+# while the producer runs. Its body (ring and staged activation) takes up
+# to this many shared bytes (MEGABAKE_WARP_ROW_COUNTED_BYTES; 0 keeps the
+# regular stages), up to the whole tile's K steps: the paired gate.up's
+# size, so the scratch union does not grow next to a table GEMM's own
+# staging (Llama-3.2-1B's LM head: 148 KiB). o (K = 2048) then holds its
+# whole tile in flight while the attention runs.
+WARP_ROW_COUNTED_BYTES = int(os.environ.get("MEGABAKE_WARP_ROW_COUNTED_BYTES", str(68 * 1024)))
+
+
+def warp_row_counted_stages(config: BodyConfig) -> BodyConfig:
+    """``config`` with a counted consumer's deeper ring (see
+    WARP_ROW_COUNTED_BYTES); unchanged when that adds no stage."""
+    threads = config.participants.participating_threads
+    per_warp = config.tiles.cta_shape[1] // (threads // 32)
+    is_paired = "_paired" in config.name
+    ways = 2 if is_paired else 1
+    vectors = config_vectors(config)
+    reduction = config.tiles.reduction_tile[0]
+    steps = -(-reduction // (256 * vectors))
+    stages = config.pipeline.stage_count
+    while (
+        stages < steps
+        and _body_bytes(threads, stages + 1, per_warp, ways, vectors, reduction) <= WARP_ROW_COUNTED_BYTES
+    ):
+        stages += 1
+    if stages <= config.pipeline.stage_count:
+        return config
+    return replace(
+        config,
+        name=_name(config.tiles.cta_shape[1], stages, is_paired, config.name.endswith("_epilogue"), vectors),
+        pipeline=replace(config.pipeline, stage_count=stages),
+        scratch=replace(
+            config.scratch,
+            size_bytes=_body_bytes(threads, stages, per_warp, ways, vectors, reduction),
+        ),
     )
 
 
@@ -378,16 +423,145 @@ def _post_code(program: TensorProgram, coordinates: tuple[str, ...] = ("o0", "o1
     return _cast_expression(value, program.store.dtype).code
 
 
+def norm_staging_enabled() -> bool:
+    """Opt-in (MEGABAKE_NORM_STAGING=1): fold a recomputed norm into the
+    warp-row contractions that read it. Off by default: Llama-3.2-1B decode
+    ran 945 -> 934 us at 16 keys (H200, 2026-11-30), but the arch_matrix
+    Llama-layout canary (8 layers, 1,024 keys) failed its plan check with it
+    (relative L2 0.124; correct with it off). Open."""
+    return os.environ.get("MEGABAKE_NORM_STAGING", "0") == "1"
+
+
+def fusable_norm(norm: TensorProgram, program: TensorProgram) -> str | None:
+    """Why the row reduction ``norm`` (an RMSNorm: a sum over the row, then
+    a per-feature post expression) cannot be computed by ``program``'s
+    warp-row body while it stages its activation, or None."""
+    from .generic import _ordered_reduction_operator, reduced_row_axes
+
+    if norm.family != "reduction" or norm.post is None or len(norm.reduction_axes) != 1:
+        return "not a row reduction with a post expression"
+    if _ordered_reduction_operator(norm.combine) != "add":
+        return "only summed statistics fold"
+    rows = reduced_row_axes(norm)
+    if rows is None:
+        return "data-dependent indices"
+    reduction = _reduction_size(program)
+    (reduced,) = [domain for domain in norm.iteration_domains if domain.axis in norm.reduction_axes]
+    outputs = [domain for domain in norm.iteration_domains if domain.axis not in norm.reduction_axes]
+    features = [domain for domain in outputs if domain.axis not in rows]
+    if reduced.size != reduction or any(domain.size != 1 for domain in outputs if domain.axis in rows):
+        return "the norm must reduce one row of the contraction's K"
+    if [domain.size for domain in features if domain.size != 1] != [reduction]:
+        return "the norm's output must be one row of K features"
+    if norm.store.dtype != program.loads[0].dtype:
+        return "the norm must store the activation's dtype"
+    if _x_elements(reduction, WARP_ROW_VECTORS) > _x_chunk(256 * WARP_ROW_VECTORS) or reduction % 8:
+        return "the activation must be staged in one chunk"
+    return None
+
+
+def _stage_normalized_activation(
+    norm: TensorProgram, base: int, threads: int, offset: int, partials: str, element: str
+) -> list[str]:
+    """The norm's output row computed into the staged activation, then a CTA
+    barrier: each thread sums its share of the row (the norm's combine),
+    warps and then the CTA add the sums, and each thread stores the post
+    expression of its features, rounded to the activation dtype. The norm's
+    inputs are ``tensor_bindings[base ...]``. The barriers are CTA-uniform
+    (the caller runs this on a CTA's first tile)."""
+    from .generic import _cast_expression, _emit_expression, reduced_row_axes
+
+    rows = reduced_row_axes(norm) or set()
+    (reduced,) = [domain for domain in norm.iteration_domains if domain.axis in norm.reduction_axes]
+    reduction = reduced.size
+    inputs = list(dict.fromkeys(load.value_id for load in norm.loads))
+    load_indices = {load.id: base + inputs.index(load.value_id) for load in norm.loads}
+    coordinates = {}
+    for domain in norm.iteration_domains:
+        if domain.axis == reduced.axis or (domain.axis not in rows and domain.size != 1):
+            coordinates[domain.axis] = "norm_k"
+        else:
+            coordinates[domain.axis] = "norm_zero"
+    from .generic import _HOISTED_LOADS, _load_access
+
+    # Each load is bound to a name first: inlined into one statement, the
+    # bounds-checked loads exceed the DSL preprocessor's recursion limit.
+    hoisted = {load.id: f"norm_load_{index}" for index, load in enumerate(norm.loads)}
+    reduce_loads = [load for load in norm.loads if load.id in _expression_load_ids(norm.combine)]
+    post_loads = [load for load in norm.loads if load.id in _expression_load_ids(norm.post)]
+
+    def bind(loads) -> list[str]:
+        return [
+            f"{hoisted[load.id]} = {_load_access(load, load_indices[load.id], norm.loads, coordinates).code}"
+            for load in loads
+        ]
+
+    token = _HOISTED_LOADS.set(hoisted)
+    try:
+        init = _emit_expression(norm.init, load_indices, coordinates, norm.loads)
+        combine = _emit_expression(norm.combine, load_indices, coordinates, norm.loads)
+        post = _cast_expression(_emit_expression(norm.post, load_indices, coordinates, norm.loads), norm.store.dtype)
+    finally:
+        _HOISTED_LOADS.reset(token)
+    unroll = ", unroll_full=True" if -(-reduction // threads) <= 16 else ""
+    indent = "            "
+    return [
+        f"{indent}norm_zero = cutlass.Int32(0)",
+        f"{indent}norm_total = {_cast_expression(init, 'torch.float32').code}",
+        f"{indent}for norm_k in cutlass.range(thread, {reduction}, {threads}{unroll}):",
+        *(f"{indent}    {line}" for line in bind(reduce_loads)),
+        f"{indent}    accumulator = norm_total",
+        f"{indent}    norm_total = {_cast_expression(combine, 'torch.float32').code}",
+        f"{indent}norm_total = cute.arch.warp_reduction_sum(norm_total)",
+        f"{indent}if lane == 0:",
+        f"{indent}    {partials}[warp] = norm_total",
+        f"{indent}cute.arch.sync_threads()",
+        f"{indent}accumulator = {partials}[0]",
+        f"{indent}for norm_warp in cutlass.range_constexpr(1, {threads // 32}):",
+        f"{indent}    accumulator = accumulator + {partials}[norm_warp]",
+        f"{indent}for norm_k in cutlass.range(thread, {reduction}, {threads}{unroll}):",
+        *(f"{indent}    {line}" for line in bind(post_loads)),
+        f"{indent}    norm_value = {post.code}",
+        f"{indent}    cute.make_tensor(ring + {offset} + norm_k, cute.make_layout(1))[0] = norm_value.to({element})",
+        f"{indent}cute.arch.sync_threads()",
+    ]
+
+
+def _expression_load_ids(expression) -> set[str]:
+    """The load ids an expression reads."""
+    from ...ir import Binary, Cast, Load, Unary, Where
+
+    ids: set[str] = set()
+    pending = [expression]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, Load):
+            ids.add(node.load_id)
+        elif isinstance(node, (Unary, Cast)):
+            pending.append(node.operand)
+        elif isinstance(node, Binary):
+            pending.extend((node.lhs, node.rhs))
+        elif isinstance(node, Where):
+            pending.extend((node.condition, node.true_value, node.false_value))
+    return ids
+
+
 def emit_warp_row_body(
     program: TensorProgram,
     config: BodyConfig,
     wait_block: int = 0,
     publish_tile: bool = False,
+    norm: TensorProgram | None = None,
 ) -> GeneratedContractionBody:
     """The regime-1 body. ``wait_block``: a counted consumer, whose
     activation comes in blocks of that many elements, each ready once its
     producer counter is nonzero; ``epilogue`` is then (counters, mode, base)
-    and mode 2 waits. ``publish_tile``: mode 1 publishes one counter per tile."""
+    and mode 2 waits. ``publish_tile``: mode 1 publishes one counter per tile.
+
+    ``norm``: the activation is that row reduction's output (an RMSNorm the
+    schedule recomputes in this interval), which the body computes itself
+    while staging the activation (_stage_normalized_activation); its inputs
+    are bound after the output."""
     is_paired = paired(program)
     ways = 2 if is_paired else 1
     threads = config.participants.participating_threads
@@ -409,7 +583,8 @@ def emit_warp_row_body(
     row_stride = dict(zip(right.axes, right.strides, strict=True))["o1"]
     output_index = len(set(indices.values()))
     tiles = -(-columns // columns_per_tile)
-    binding_type = ", ".join("cute.Tensor" for _ in range(output_index + 1))
+    norm_inputs = len(dict.fromkeys(load.value_id for load in norm.loads)) if norm is not None else 0
+    binding_type = ", ".join("cute.Tensor" for _ in range(output_index + 1 + norm_inputs))
     slots = rows * ways * vectors  # 16-byte slots per lane and stage
     ring_elements = threads * stages * slots * 8
     chunk = _x_chunk(step_elements)
@@ -435,7 +610,7 @@ def emit_warp_row_body(
         index = (v * rows + r) * ways + way
         return f"((({stage}) * {slots} + {index}) * {threads} + thread) * 8"
 
-    def issue(stage: str, step: str, indent: str) -> list[str]:
+    def issue(stage: str, step: str, indent: str, row: str = "row") -> list[str]:
         out = []
         for v in range(vectors):
             column = f"({step}) * {step_elements} + {v * 256} + lane * 8"
@@ -447,7 +622,7 @@ def emit_warp_row_body(
                 for way, base in enumerate(("w_base", "w2_base")[:ways]):
                     out.append(
                         f"{guard}cute.copy(copy_atom, "
-                        + gvec(base, f"row_{r} * {row_stride} + cutlass.Int64({column})")
+                        + gvec(base, f"{row}_{r} * {row_stride} + cutlass.Int64({column})")
                         + ", "
                         + svec(slot(stage, v, r, way))
                         + ")"
@@ -455,29 +630,61 @@ def emit_warp_row_body(
         out.append(f"{indent}cute.arch.cp_async_commit_group()")
         return out
 
+    def tile_rows(name: str, tile: str, indent: str) -> list[str]:
+        """``{name}_r``: this warp's weight rows of ``tile`` (clamped)."""
+        out = [f"{indent}{name}_n0 = cutlass.Int32({tile}) * {columns_per_tile} + warp * {rows}"]
+        for r in range(rows):
+            out.append(f"{indent}{name}_{r} = cutlass.Int64({name}_n0 + {r})")
+            out.append(f"{indent}if {name}_n0 + {r} >= {columns}:")
+            out.append(f"{indent}    {name}_{r} = cutlass.Int64({columns - 1})")
+        return out
+
+    # Cross-tile pipelining: the ring runs on from one tile to the next. A
+    # tile's last ``stages`` steps issue the next tile's first steps into the
+    # stages they free, so a CTA with several tiles (paired gate.up: about
+    # four) never drains the ring between them. The kernel prologue fills it
+    # for the CTA's first tile; ``stage`` and the commit-group count carry
+    # over, so ``wait_group(stages - 1)`` still means "the step being
+    # consumed has landed". Without enough steps to fill the ring each tile
+    # keeps its own prologue (empty groups past the last step), as it does
+    # with MEGABAKE_WARP_ROW_CROSS_TILE=0.
+    continuous = steps >= stages and os.environ.get("MEGABAKE_WARP_ROW_CROSS_TILE", "1") == "1"
     lines: list[str] = []
-    lines.append(f"        n0 = cutlass.Int32(tile) * {columns_per_tile} + warp * {rows}")
-    for r in range(rows):
-        lines.append(f"        row_{r} = cutlass.Int64(n0 + {r})")
-        lines.append(f"        if n0 + {r} >= {columns}:")
-        lines.append(f"            row_{r} = cutlass.Int64({columns - 1})")
-    # Prologue: S stages in flight (empty groups past the last step, so the
-    # wait below always means "the step being consumed has landed").
-    for stage in range(stages):
-        if stage < steps:
-            lines += issue(str(stage), str(stage), "        ")
-        else:
-            lines.append("        cute.arch.cp_async_commit_group()")
+    if continuous:
+        prologue = tile_rows("row", "block", "    ")
+        prologue.append(f"    if block < {tiles}:")
+        for stage in range(stages):
+            prologue += issue(str(stage), str(stage), "        ")
+        prologue.append("    stage = cutlass.Int32(0)")
+    lines += tile_rows("row", "tile", "        ")
+    lines.append("        n0 = row_n0")
+    if continuous:
+        lines += tile_rows("next_row", "tile + workers", "        ")
+    else:
+        # Prologue: S stages in flight (empty groups past the last step, so
+        # the wait below always means "the step being consumed has landed").
+        for stage in range(stages):
+            if stage < steps:
+                lines += issue(str(stage), str(stage), "        ")
+            else:
+                lines.append("        cute.arch.cp_async_commit_group()")
+        lines.append("        stage = cutlass.Int32(0)")
     for r in range(rows):
         for way in range(ways):
             lines.append(f"        acc{way}_{r} = cutlass.Float32(0.0)")
-    lines.append("        stage = cutlass.Int32(0)")
     for c in range(chunks):
         first_step, stop_step = c * chunk_steps, min((c + 1) * chunk_steps, steps)
         lines.append("        if tile == block:")
-        lines += _stage_activation(
-            c * chunk, min(chunk, reduction - c * chunk), threads, ring_elements, wait_block, reduction, gvec, svec
-        )
+        if norm is not None:
+            if chunks != 1 or wait_block:
+                raise ValueError("a folded norm needs a single-chunk, uncounted activation")
+            lines += _stage_normalized_activation(
+                norm, output_index + 1, threads, ring_elements, "norm_partials", element
+            )
+        else:
+            lines += _stage_activation(
+                c * chunk, min(chunk, reduction - c * chunk), threads, ring_elements, wait_block, reduction, gvec, svec
+            )
         lines.append(f"        for step in cutlass.range({first_step}, {stop_step}, unroll=1):")
         lines.append(f"            cute.arch.cp_async_wait_group({stages - 1})")
         for v in range(vectors):
@@ -496,14 +703,18 @@ def emit_warp_row_body(
                     )
         lines.append(f"            if step + {stages} < {steps}:")
         lines += issue("stage", f"step + {stages}", "                ")
+        if continuous:
+            lines.append(f"            elif tile + workers < {tiles}:")
+            lines += issue("stage", f"step + {stages - steps}", "                ", row="next_row")
         lines.append("            else:")
         lines.append("                cute.arch.cp_async_commit_group()")
         lines.append("            stage = stage + cutlass.Int32(1)")
         lines.append(f"            if stage == cutlass.Int32({stages}):")
         lines.append("                stage = cutlass.Int32(0)")
-    # The next tile's prologue rewrites this lane's slots: its own copies
-    # must have landed (and been read, which they have) first.
-    lines.append("        cute.arch.cp_async_wait_group(0)")
+    if not continuous:
+        # The next tile's prologue rewrites this lane's slots: its own copies
+        # must have landed (and been read, which they have) first.
+        lines.append("        cute.arch.cp_async_wait_group(0)")
     for r in range(rows):
         for way in range(ways):
             lines.append(f"        acc{way}_{r} = cute.arch.warp_reduction_sum(acc{way}_{r})")
@@ -530,6 +741,17 @@ def emit_warp_row_body(
             "cutlass.Int32(1), op=\"add\", dtype=\"s32\", sem=\"release\", scope=\"gpu\")"
         )
     body = "\n".join(lines)
+    # A folded norm's per-warp partial sums sit past the staged activation.
+    norm_init = (
+        f"    norm_partials = cute.make_tensor(scratch.iterator + {(ring_elements + x_elements) // 2}, "
+        f"cute.make_layout({warps}))\n"
+        if norm is not None
+        else ""
+    )
+    prologue_source = "\n".join(prologue) + "\n" if continuous else ""
+    # Every lane's copies land before the body returns (the next phase may
+    # reuse the shared slice).
+    drain = "    cute.arch.cp_async_wait_group(0)\n" if continuous else ""
     counted_unpack = (
         "    counters, wait_mode, wait_base = epilogue\n" if (wait_block or publish_tile) else ""
     )
@@ -551,7 +773,7 @@ def run(
     output = tensor_bindings[{output_index}]
     x_base = tensor_bindings[{x_index}].iterator
     w_base = tensor_bindings[{w_index}].iterator
-{w2_init}    lane = thread % 32
+{w2_init}{norm_init}    lane = thread % 32
     warp = thread // 32
     # This CTA's stage ring ({ring_elements} 16-bit elements of the phase's
     # shared slice), then the staged activation ({x_elements}).
@@ -561,14 +783,14 @@ def run(
         {element},
         num_bits_per_copy=128,
     )
-{counted_unpack}    for tile in cutlass.range(block, {tiles}, workers):
+{counted_unpack}{prologue_source}    for tile in cutlass.range(block, {tiles}, workers):
 {body}
-'''
+{drain}'''
     return GeneratedContractionBody(
         source=source,
         threads_per_cta=threads,
         tile_count=tiles,
-        scratch_elements=(ring_elements + x_elements) // 2,
+        scratch_elements=(ring_elements + x_elements) // 2 + (warps if norm is not None else 0),
     )
 
 
@@ -695,9 +917,15 @@ MMA_THREADS = 128
 
 
 def mma_contraction_enabled() -> bool:
-    """Off by default: with an FP16 bias + GELU epilogue (77 x 1024 x 1000)
-    some calls leave output elements unwritten, depending on timing (correct
-    under compute-sanitizer and in other call orders; open, 2026-11-30).
+    """Off by default: when the product feeds a later phase (an FP16 bias
+    epilogue, then a GELU phase), some calls leave that phase reading ~0 or
+    garbage (e.g. 77 x 2560 -> 1000: about 1 in 5 first calls and half of
+    back-to-back second calls after a fresh compile). Ruled out
+    (2026-11-30): cp.async and its zero fill (synchronous staging fails the
+    same), store visibility (a GPU fence after each tile's stores fails the
+    same), overlapping launches (a sync between calls fails the same) and
+    multi-tile CTAs; the product alone as the graph output never fails, and
+    the generic contraction in the same plan never fails. Open.
     MEGABAKE_CONTRACTION_MMA=1 turns it on (tests/gpu/test_contraction_mma.py)."""
     return os.environ.get("MEGABAKE_CONTRACTION_MMA", "0") == "1"
 
@@ -990,6 +1218,9 @@ def emit_mma_body(program: TensorProgram, config: BodyConfig) -> GeneratedContra
             if is_paired:
                 epilogue.append(f"                accumulator_1 = acc1_{nt}[{e}]")
             epilogue.append(f"                stored = {post}")
+            # The output may be bound in its consumer's shape (a fused
+            # epilogue writes the consumer's value), so stores go through the
+            # bound tensor's iterator at the program's own strides.
             epilogue.append(f"                cute.make_tensor(output.iterator + {offset}, cute.make_layout(1))[0] = stored")
     acc_init = "".join(
         f"        acc{way}_{nt} = accumulator_fragment()\n" for way in range(ways) for nt in range(n_tiles)
@@ -1080,11 +1311,12 @@ class UniversalContractionProvider:
         workers: int | None = None,
         wait_block: int = 0,
         publish_tile: bool = False,
+        norm: TensorProgram | None = None,
     ) -> GeneratedContractionBody:
         del workers
         if config.tiles.mma_family == "mma_sync":
             return emit_mma_body(program, config)
-        return emit_warp_row_body(program, config, wait_block, publish_tile)
+        return emit_warp_row_body(program, config, wait_block, publish_tile, norm)
 
     def widen(self, program: TensorProgram, config: BodyConfig, threads: int) -> BodyConfig:
         if config.tiles.mma_family == "mma_sync":

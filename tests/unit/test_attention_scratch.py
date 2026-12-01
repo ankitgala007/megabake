@@ -25,10 +25,31 @@ def _target():
     return TargetFacts("sm90a", 32, 1024, 232448, 255, 132, True, True)
 
 
-def _attention_region(keys: int) -> Region:
-    query = torch.randn(1, 4, keys, 64, dtype=torch.bfloat16)
-    key = torch.randn(1, 4, keys, 64, dtype=torch.bfloat16)
-    regions = _regions(_Attention(), query, key, key)
+class _BooleanMaskAttention(torch.nn.Module):
+    """Hugging Face eager's shape: scores plus ``where(mask, 0, min)`` for a
+    boolean mask computed in the graph (causal and padding), an FP32
+    softmax rounded back, then ``@ value`` (a typed_where mask whose
+    condition the body reads as a tensor)."""
+
+    def forward(self, query, key, value, padding):
+        rows = torch.arange(query.shape[2]).view(1, 1, -1, 1)
+        columns = torch.arange(key.shape[2]).view(1, 1, 1, -1)
+        visible = (columns <= rows) & padding
+        scores = (query @ key.transpose(-1, -2)) * query.shape[-1] ** -0.5
+        zero = torch.zeros((), dtype=scores.dtype)
+        fill = torch.full((), torch.finfo(scores.dtype).min, dtype=scores.dtype)
+        scores = scores + torch.where(visible, zero, fill)
+        return torch.softmax(scores, dim=-1, dtype=torch.float32).to(query.dtype) @ value
+
+
+def _attention_region(keys: int, head_dim: int = 64, boolean_mask: bool = False) -> Region:
+    query = torch.randn(1, 4, keys, head_dim, dtype=torch.bfloat16)
+    key = torch.randn(1, 4, keys, head_dim, dtype=torch.bfloat16)
+    if boolean_mask:
+        padding = torch.ones(1, 1, 1, keys, dtype=torch.bool)
+        regions = _regions(_BooleanMaskAttention(), query, key, key, padding)
+    else:
+        regions = _regions(_Attention(), query, key, key)
     for region in regions:
         for candidate in region.fusion_candidates:
             if candidate.tensor_program is not None and candidate.tensor_program.family == "attention":
@@ -74,3 +95,24 @@ def test_tensor_core_prefill_scratch_does_not_grow_with_the_keys(keys):
     body = provider.emit(region.tensor_programs[0], provider.widen(region.tensor_programs[0], config, 256))
     ast.parse(body.source)
     assert "mma_16816(" in body.source and "ldmatrix_x4(" in body.source
+
+
+@pytest.mark.parametrize(("head_dim", "boolean_mask"), [(256, False), (64, True), (128, True)])
+def test_tensor_core_prefill_takes_wide_heads_and_boolean_masks(head_dim, boolean_mask):
+    from megabake.bodies.cuda.attention_common import _prefill_mma_rejection, prefill_mma_scratch_bytes
+
+    region = _attention_region(128, head_dim, boolean_mask)
+    program = region.tensor_programs[0]
+    assert _prefill_mma_rejection(program, region.semantics, 128) is None
+    provider = AttentionBodyProvider()
+    policy = SelectionPolicy(mode="prefill", table_launch=True)
+    (config,) = provider.get_candidates(region, _target(), policy).configurations
+    assert config.scratch.size_bytes >= prefill_mma_scratch_bytes(head_dim)
+    body = provider.emit(program, provider.widen(program, config, 256))
+    ast.parse(body.source)
+    assert "mma_16816(" in body.source
+    if head_dim > 128:
+        # Two 128-dim P V parts, each staging K and V again.
+        assert body.source.count("# Pass 2, dimensions") == 2
+    if boolean_mask:
+        assert "mask_key" in body.source and "if not tensor_bindings" in body.source

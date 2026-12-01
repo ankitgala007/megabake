@@ -406,10 +406,18 @@ class G0RangeBodyProvider:
 # Swapping the operands puts 64 weight rows on WGMMA's M side and the tokens
 # on N=16. On 60 SMs this doubles decode GEMM bandwidth (0.84-1.04 to
 # 1.78-2.07 TB/s), matching cuBLAS.
-SWAP_AB_MAX_ROWS = 64
+#
+# MEGABAKE_SWAP_AB_MAX_ROWS=128 takes a 128-token prefill too (WGMMA N=128,
+# five pipeline stages of 64 weight rows and 128 token rows in the shared
+# GEMM budget, the producer ring off): its GEMMs get swapAB's fused
+# epilogues, paired gate + up and split-K (a 2-layer canary went from 137 to
+# 39 phases), but Llama-3.2-1B's 128-token prefill ran slower, 2,096 ->
+# 2,520 us (sdpa) and 2,173 -> 2,609 us (eager), H200 2026-11-30, so 64
+# stays the default.
+SWAP_AB_MAX_ROWS = int(os.environ.get("MEGABAKE_SWAP_AB_MAX_ROWS", "64"))
 # WGMMA N tiles for the token rows of swapAB launches; a launch takes the
 # smallest that holds its largest GEMM.
-SWAP_AB_ROW_TILES = (16, 32, 64)
+SWAP_AB_ROW_TILES = (16, 32, 64, 128)
 
 
 # Split-K (Mirage splits small-N linears the same way): a decode projection

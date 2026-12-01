@@ -48,8 +48,10 @@ def _bodies(backend) -> list[str]:
 
 @pytest.mark.parametrize(("m", "k", "n", "dtype"), [(77, 2560, 1000, torch.float16), (130, 1152, 333 * 8, torch.bfloat16)])
 def test_mma_linear_with_epilogue_matches_eager(m, k, n, dtype, request):
-    if dtype is torch.float16:
-        request.applymarker(pytest.mark.xfail(reason="open race: FP16 GELU epilogue leaves outputs unwritten", strict=False))
+    if (m, n) == (77, 1000):
+        # Its FP16 product feeds a GELU phase: the open race of
+        # contraction.mma_contraction_enabled.
+        request.applymarker(pytest.mark.xfail(reason="open race: MMA result read by a later phase", strict=False))
     torch.manual_seed(0)
     model = _Linear(k, n, dtype)
     x = torch.randn(m, k, device="cuda", dtype=dtype)

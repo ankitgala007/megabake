@@ -6,13 +6,19 @@ weights, no checkpoint download), chosen so that together they cover the
 shapes a single-model benchmark never meets:
 
 - ``llama_gqa_bf16``: Llama-3.2-1B's layout (GQA 32/8, head_dim 64, 128k vocab).
-- ``qwen3_qknorm_bf16``: Qwen3-0.6B's layout (q/k RMSNorm, head_dim 128,
-  152k vocab).
-- ``gemma3_hd256_bf16``: Gemma-3-1B's layout (head_dim 256, MQA, 262k vocab)
-  with attention-logit and final-logit softcapping, eager attention.
+- ``qwen3_qknorm_bf16``: Qwen3-4B's width (q/k RMSNorm, GQA 32/8, head_dim
+  128, 152k vocab), 4 layers.
+- ``gemma3_hd256_bf16``: Gemma-3-4B's width (head_dim 256, GQA 8/4, 262k
+  vocab) with attention-logit and final-logit softcapping, eager attention,
+  4 layers.
 - ``phi_layernorm_fp16_odd``: Phi-2's layout in FP16 (LayerNorm, GELU, biases,
   partial rotary, head_dim 80, an odd 50,257 vocabulary), eager attention
   (its score and value matmuls reach the post-grad graph as 3-D bmm).
+- ``deepseek_bmm_bf16``: DeepSeek-V2's absorbed multi-head latent attention
+  (a custom module, ``_LatentAttentionLM``): per head, queries project into
+  the 512-wide KV latent and the attention output back out of it with 3-D
+  ``torch.bmm`` ([16, seq, 128] @ [16, 128, 512] and [16, seq, 512] @
+  [16, 512, 128]); prefill only (no cache layout of its own to decode with).
 
 Cells: decode at ``--contexts`` (default 16 and 1024, with greedy argmax
 inside the graph) and prefill over ``--prompt-tokens`` (default 128). Per
@@ -73,6 +79,9 @@ class Canary:
     dtype: torch.dtype
     attention: str
     config: dict[str, Any] = field(default_factory=dict)
+    # Decoder layers (None: --layers); production-width canaries take fewer.
+    layers: int | None = None
+    modes: tuple[str, ...] = ("decode", "prefill")
 
 
 CANARIES = {
@@ -94,11 +103,12 @@ CANARIES = {
         torch.bfloat16,
         "sdpa",
         dict(
-            vocab_size=151936, hidden_size=1024, intermediate_size=3072, num_attention_heads=16,
+            vocab_size=151936, hidden_size=2560, intermediate_size=9728, num_attention_heads=32,
             num_key_value_heads=8, head_dim=128, rms_norm_eps=1e-6, tie_word_embeddings=True,
             rope_parameters={"rope_type": "default", "rope_theta": 1000000.0},
             max_position_embeddings=8192,
         ),
+        layers=4,
     ),
     "gemma3_hd256_bf16": Canary(
         "gemma3_hd256_bf16",
@@ -106,12 +116,13 @@ CANARIES = {
         torch.bfloat16,
         "eager",
         dict(
-            vocab_size=262144, hidden_size=1152, intermediate_size=6912, num_attention_heads=4,
-            num_key_value_heads=1, head_dim=256, query_pre_attn_scalar=256, rms_norm_eps=1e-6,
+            vocab_size=262144, hidden_size=2560, intermediate_size=10240, num_attention_heads=8,
+            num_key_value_heads=4, head_dim=256, query_pre_attn_scalar=256, rms_norm_eps=1e-6,
             # A window past every cache below: sliding layers attend as full ones.
             sliding_window=4096, final_logit_softcapping=30.0, attn_logit_softcapping=50.0,
             tie_word_embeddings=True, max_position_embeddings=8192,
         ),
+        layers=4,
     ),
     "phi_layernorm_fp16_odd": Canary(
         "phi_layernorm_fp16_odd",
@@ -125,7 +136,73 @@ CANARIES = {
             tie_word_embeddings=False, max_position_embeddings=8192,
         ),
     ),
+    "deepseek_bmm_bf16": Canary(
+        "deepseek_bmm_bf16",
+        "latent",
+        torch.bfloat16,
+        "eager",
+        dict(
+            vocab_size=102400, hidden_size=2048, intermediate_size=10944, num_attention_heads=16,
+            head_dim=128, kv_lora_rank=512, rms_norm_eps=1e-6,
+        ),
+        modes=("prefill",),
+    ),
 }
+
+
+class _LatentAttentionLM(torch.nn.Module):
+    """A DeepSeek-V2-style decoder with absorbed multi-head latent attention:
+    the KV cache is one 512-wide latent per token, shared by every head;
+    queries are absorbed into it (q @ W_UK per head, a 3-D bmm) and the
+    attention output is lifted back per head (o_latent @ W_UV, a 3-D bmm).
+    RMSNorm, a SiLU-gated MLP and an untied LM head around it."""
+
+    def __init__(self, config: dict[str, Any], layers: int):
+        super().__init__()
+        hidden, heads, head_dim = config["hidden_size"], config["num_attention_heads"], config["head_dim"]
+        rank, inter = config["kv_lora_rank"], config["intermediate_size"]
+        self.heads, self.head_dim, self.eps = heads, head_dim, config["rms_norm_eps"]
+        self.embed = torch.nn.Embedding(config["vocab_size"], hidden)
+        self.layers = torch.nn.ModuleList()
+        for _ in range(layers):
+            layer = torch.nn.Module()
+            layer.attn_norm = torch.nn.Parameter(torch.ones(hidden))
+            layer.q = torch.nn.Linear(hidden, heads * head_dim, bias=False)
+            layer.kv = torch.nn.Linear(hidden, rank, bias=False)
+            layer.w_uk = torch.nn.Parameter(torch.randn(heads, head_dim, rank) * head_dim**-0.5)
+            layer.w_uv = torch.nn.Parameter(torch.randn(heads, rank, head_dim) * rank**-0.5)
+            layer.o = torch.nn.Linear(heads * head_dim, hidden, bias=False)
+            layer.mlp_norm = torch.nn.Parameter(torch.ones(hidden))
+            layer.gate = torch.nn.Linear(hidden, inter, bias=False)
+            layer.up = torch.nn.Linear(hidden, inter, bias=False)
+            layer.down = torch.nn.Linear(inter, hidden, bias=False)
+            self.layers.append(layer)
+        self.norm = torch.nn.Parameter(torch.ones(hidden))
+        self.lm_head = torch.nn.Linear(hidden, config["vocab_size"], bias=False)
+        self.config = type("Config", (), {"use_cache": False, **config, "num_hidden_layers": layers})()
+
+    def _rms(self, x, weight):
+        variance = x.float().pow(2).mean(-1, keepdim=True)
+        return weight * (x.float() * torch.rsqrt(variance + self.eps)).to(x.dtype)
+
+    def forward(self, input_ids, attention_mask=None):
+        x = self.embed(input_ids)  # [1, S, H]
+        length = x.shape[1]
+        causal = torch.ones(length, length, dtype=torch.bool, device=x.device).tril()
+        for layer in self.layers:
+            h = self._rms(x, layer.attn_norm)[0]  # [S, H]
+            q = layer.q(h).view(length, self.heads, self.head_dim).transpose(0, 1)  # [heads, S, d]
+            latent = layer.kv(h)  # [S, rank]
+            q_latent = torch.bmm(q, layer.w_uk)  # [heads, S, rank]
+            scores = torch.matmul(q_latent, latent.t()) * self.head_dim**-0.5
+            scores = torch.where(causal, scores, torch.full((), float("-inf"), dtype=scores.dtype, device=scores.device))
+            weights = torch.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+            o_latent = torch.matmul(weights, latent)  # [heads, S, rank]
+            o = torch.bmm(o_latent, layer.w_uv)  # [heads, S, d]
+            x = x + layer.o(o.transpose(0, 1).reshape(1, length, -1))
+            h = self._rms(x, layer.mlp_norm)
+            x = x + layer.down(torch.nn.functional.silu(layer.gate(h)) * layer.up(h))
+        return self.lm_head(self._rms(x, self.norm))
 
 
 def _config(canary: Canary, layers: int):
@@ -141,6 +218,13 @@ def _model(canary: Canary, layers: int) -> torch.nn.Module:
     from transformers import AutoModelForCausalLM
 
     torch.manual_seed(0)
+    if canary.family == "latent":
+        with torch.device("cuda"):
+            model = _LatentAttentionLM(canary.config, layers).to(canary.dtype)
+        for parameter in model.parameters():
+            if parameter.dim() >= 2 and parameter.shape[0] != canary.config["num_attention_heads"]:
+                torch.nn.init.normal_(parameter, std=0.02)
+        return model.eval()
     config = _config(canary, layers)
     with torch.device("cuda"):
         model = AutoModelForCausalLM.from_config(
@@ -239,19 +323,22 @@ def _run(cell: dict, model, call_kwargs, reset, kv_layers, counters, args, sol: 
 
 def run_cell(canary: Canary, mode: str, context: int | None, args) -> dict:
     name = f"{canary.name}_{mode}" + (f"_{context}" if context is not None else "")
-    cell: dict[str, Any] = {"name": name, "canary": canary.name, "mode": mode, "attention": canary.attention}
+    layers = canary.layers or args.layers
+    cell: dict[str, Any] = {
+        "name": name, "canary": canary.name, "mode": mode, "attention": canary.attention, "layers": layers,
+    }
     model = setup = None
     try:
         if mode == "decode":
             calls = fm._calls_needed(args)
             capacity = fm.decode_capacity(context, calls)
-            setup = _decode_setup(canary, args.layers, context, capacity, calls)
+            setup = _decode_setup(canary, layers, context, capacity, calls)
             model = setup.model
             cell.update(context=context, capacity=capacity, argmax=args.argmax)
             sol = fm._sol_floor(model, "decode", 1, context, 1)
             result = _run(cell, model, setup.call_kwargs, setup.reset, setup.kv_layers, setup.counters, args, sol)
         else:
-            model = _model(canary, args.layers)
+            model = _model(canary, layers)
             prompt = (fm.PROMPT * -(-args.prompt_tokens // len(fm.PROMPT)))[: args.prompt_tokens]
             ids = torch.tensor([prompt], device="cuda")
             kwargs = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
@@ -299,7 +386,9 @@ def main() -> None:
     parser.add_argument("--modes", nargs="+", choices=("prefill", "decode"), default=["decode", "prefill"])
     parser.add_argument("--contexts", type=int, nargs="+", default=[16, 1024])
     parser.add_argument("--prompt-tokens", type=int, default=128)
-    parser.add_argument("--layers", type=int, default=8, help="decoder layers of every canary")
+    parser.add_argument(
+        "--layers", type=int, default=8, help="decoder layers of the canaries without their own count"
+    )
     parser.add_argument("--variants", nargs="+", choices=fm.VARIANTS, default=["megabake"])
     parser.add_argument("--no-argmax", dest="argmax", action="store_false", help="decode without in-graph argmax")
     parser.add_argument("--samples", type=int, default=20)
@@ -313,9 +402,9 @@ def main() -> None:
     cells = []
     for name in args.canaries:
         canary = CANARIES[name]
-        if "decode" in args.modes:
+        if "decode" in args.modes and "decode" in canary.modes:
             cells.extend(run_cell(canary, "decode", context, args) for context in args.contexts)
-        if "prefill" in args.modes:
+        if "prefill" in args.modes and "prefill" in canary.modes:
             cells.append(run_cell(canary, "prefill", None, args))
     problems = [problem for cell in cells for problem in _check(cell, args.min_sol)]
     report = {
@@ -325,7 +414,8 @@ def main() -> None:
         "argmax": args.argmax,
         "min_sol": args.min_sol,
         "canaries": {name: {"family": CANARIES[name].family, "dtype": str(CANARIES[name].dtype),
-                            "attention": CANARIES[name].attention, **CANARIES[name].config}
+                            "attention": CANARIES[name].attention,
+                            "layers": CANARIES[name].layers or args.layers, **CANARIES[name].config}
                      for name in args.canaries},
         "summary": [
             {

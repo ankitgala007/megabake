@@ -34,6 +34,7 @@ from .bodies.cuda.sm90.cutlass_gemm import gemm_stamp_address
 from .bodies.cuda.contraction import (
     interval_warp_row_columns,
     is_warp_row_body,
+    warp_row_counted_stages,
     warp_row_prefetch_geometry,
     warp_row_with_columns,
 )
@@ -77,6 +78,7 @@ from .runtime import (
 )
 from .schedule import (
     EventSchedule,
+    ScheduledPhase,
     counted_attention_producer,
     counter_block,
     fold_consumers,
@@ -971,6 +973,9 @@ def _emit_table_module(
             else -(-math.prod(producer.program.store.shape) // block)
         )
 
+    # Recomputed norms that their warp-row readers compute while staging
+    # their activation (_warp_row_norm_folds): no phase of their own.
+    norm_folds, folded_norm_phases = _warp_row_norm_folds(plan, selected)
     for phase in plan.phases:
         selection = selected[phase.region_id]
         if is_table_gemm(phase.body.provider):
@@ -1169,6 +1174,13 @@ def _emit_table_module(
                 if rows is not None and rows > selection.body.tiles.cta_shape[1]:
                     selection = replace(selection, body=_with_row_columns(selection.body, rows))
                     selected[phase.region_id] = selection
+        if phase.index in wait_blocks and is_warp_row_body(phase.body) and phase.body.provider == "contraction":
+            # A counted warp-row consumer streams a deeper ring while its
+            # producer runs (contraction.WARP_ROW_COUNTED_BYTES).
+            deeper = warp_row_counted_stages(selection.body)
+            if deeper is not selection.body:
+                selection = replace(selection, body=deeper)
+                selected[phase.region_id] = selection
         counting: dict[str, Any] = {}
         if phase.index in wait_blocks:
             counting["wait_block"] = wait_blocks[phase.index]
@@ -1176,6 +1188,8 @@ def _emit_table_module(
             counting["publish_tile"] = True
         if phase.index in head_publish_bases:
             counting["publish_heads"] = True
+        if phase.index in norm_folds:
+            counting["norm"] = selected[norm_folds[phase.index]].program
         generated = _generate_device_body(
             selection,
             workers=plan.launch.grid_size,
@@ -1223,6 +1237,15 @@ def _emit_table_module(
                 _tensor_name(tensor_arguments, selection.outputs[0], phase.region_id, "output"),
             )
         )
+        if phase.index in norm_folds:
+            # The folded norm's inputs, bound after the output.
+            norm_region = norm_folds[phase.index]
+            slots.extend(
+                _tensor_argument_index(
+                    tensor_arguments, _tensor_name(tensor_arguments, value_id, norm_region, "input")
+                )
+                for value_id in dict.fromkeys(load.value_id for load in selected[norm_region].program.loads)
+            )
         calls: list[tuple[str, tuple[int, ...], Any, int]] = [
             (body_symbol, tuple(slots), generated, step)
         ]
@@ -1355,6 +1378,10 @@ def _emit_table_module(
         )
         phase_tiles.append(max(call[2].tile_count for call in calls))
         phase_units[phase.index] = phase_tiles[-1]
+        if phase.index in folded_norm_phases:
+            # Its readers compute it themselves.
+            phase_tiles[-1] = 0
+            phase_units[phase.index] = 0
         phase_records.append(
             PhaseEmission(
                 phase.index,
@@ -2736,6 +2763,67 @@ def _l2_prefetch_source(column: int, tensor_count: int, slot_width: int, threads
         ]
     # Inside the barrier branch of the phase loop.
     return textwrap.indent("\n".join(lines) + "\n", "    ")
+
+
+def _warp_row_norm_folds(
+    plan: KernelPlan, selected: Mapping[str, SelectedBody]
+) -> tuple[dict[int, str], set[int]]:
+    """(reader phase index -> norm region, the norm's phase indices) for
+    recomputed row norms whose every reader is a warp-row contraction taking
+    the norm's output as its activation: q, k and v, or the paired gate.up,
+    after an RMSNorm the schedule recomputes on every CTA. Each reader's body
+    computes the norm while it stages its activation
+    (contraction._stage_normalized_activation), which saves the norm's
+    store of the row and the readers' load of it back, and the norm's phase
+    runs no tiles. A norm stays a phase when any reader is something else,
+    when an interval reads it without its own copy, or when its output is a
+    graph output."""
+    from .bodies.cuda.contraction import fusable_norm, norm_staging_enabled
+
+    if not norm_staging_enabled():
+        return {}, set()
+    outputs = set(plan.graph.outputs) if plan.graph is not None else set()
+    copies: dict[str, list[ScheduledPhase]] = {}
+    for phase in plan.phases:
+        if phase.recompute:
+            copies.setdefault(phase.region_id, []).append(phase)
+    folds: dict[int, str] = {}
+    skipped: set[int] = set()
+    interval_of: dict[int, int] = {}
+    interval = 0
+    for phase in plan.phases:
+        interval_of[phase.index] = interval
+        if phase.barrier is not None:
+            interval += 1
+    values = plan.graph.values if plan.graph is not None else {}
+
+    def storage(value_id: str) -> str:
+        """The storage a value lives in (readers load reshaped views)."""
+        value = values.get(value_id)
+        return value.storage_relation.storage_id if value is not None else value_id
+
+    for region, norm_phases in copies.items():
+        norm = selected[region].program
+        if norm.family != "reduction" or norm.store.value_id in outputs:
+            continue
+        normed = storage(norm.store.value_id)
+        readers = [phase for phase in plan.phases if region in phase.dependencies]
+        own_copy = {interval_of[phase.index] for phase in norm_phases}
+        if not readers or any(
+            phase.recompute
+            or phase.counted
+            or not is_warp_row_body(phase.body)
+            or phase.body.provider != "contraction"
+            or interval_of[phase.index] not in own_copy
+            or storage(selected[phase.region_id].program.loads[0].value_id) != normed
+            or any(storage(load.value_id) == normed for load in selected[phase.region_id].program.loads[1:])
+            or fusable_norm(norm, selected[phase.region_id].program) is not None
+            for phase in readers
+        ):
+            continue
+        folds.update((phase.index, region) for phase in readers)
+        skipped.update(phase.index for phase in norm_phases)
+    return folds, skipped
 
 
 def counted_partition_enabled() -> bool:

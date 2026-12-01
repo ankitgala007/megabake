@@ -6,6 +6,9 @@ shared memory (``CopyG2SOp``) that zero-fills when predicated off, an
 and one ``mma.sync.m16n8k16`` (``MmaF16BF16Op``) on per-lane fragments, with
 PTX's fragment conventions (checked against torch, 2026-11-30):
 
+A predicated-off ``cp_async_16`` zero-fills through the copy itself
+(``cp.async.cg.shared.global [s], [g], 16, 0``, checked in the PTX).
+
 - A (16 x 16, row): ``ldmatrix_x4`` of matrices (rows 0-7, k 0-7),
   (rows 8-15, k 0-7), (rows 0-7, k 8-15), (rows 8-15, k 8-15), lanes
   8j..8j+7 giving the rows of matrix j; 8 elements per lane.
@@ -32,25 +35,29 @@ def cp_async_16(
     element: cutlass.Constexpr,
 ):
     """16 bytes from ``global_address`` to ``shared_address`` with
-    ``cp.async`` (cache mode GLOBAL); zeros instead when ``valid`` is false,
-    stored synchronously so no copy lands after the caller's next barrier."""
+    ``cp.async`` (cache mode GLOBAL). The copy is predicated rather than
+    branched around: ``valid`` false lowers to ``src-size = 0``, so the
+    copy itself zero-fills the 16 bytes and reads nothing (``global_address``
+    must still be a mapped address; callers clamp it). Every write to the
+    slot is then one asynchronous copy ordered by ``cp.async.wait_group``;
+    a synchronous zero store next to in-flight copies of other tiles is
+    what left stale bytes behind."""
     destination = cute.make_tensor(
         cute.make_ptr(element, shared_address, cute.AddressSpace.smem, assumed_align=16),
-        cute.make_layout(8),
+        cute.make_layout(((8, 1), 1)),
     )
-    if valid:
-        source = cute.make_tensor(
-            cute.make_ptr(element, global_address, cute.AddressSpace.gmem, assumed_align=16),
-            cute.make_layout(8),
-        )
-        atom = cute.make_copy_atom(
-            cute.nvgpu.cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL),
-            element,
-            num_bits_per_copy=128,
-        )
-        cute.copy(atom, source, destination)
-    else:
-        destination.fill(0.0)
+    source = cute.make_tensor(
+        cute.make_ptr(element, global_address, cute.AddressSpace.gmem, assumed_align=16),
+        cute.make_layout(((8, 1), 1)),
+    )
+    predicate = cute.make_rmem_tensor(cute.make_layout((1, 1)), cutlass.Boolean)
+    predicate[0] = valid
+    atom = cute.make_copy_atom(
+        cute.nvgpu.cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL),
+        element,
+        num_bits_per_copy=128,
+    )
+    cute.copy(atom, source, destination, pred=predicate)
 
 
 def a_fragment(element):
